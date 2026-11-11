@@ -2082,14 +2082,21 @@ Attributes:
         Default is False.
     enable_mmap (bool): Whether to use memory-mapped I/O for data files.
         Default is True.
+    sync_wal (bool): fsync the write-ahead log before each write call
+        returns, so acknowledged writes survive power loss. Default is True.
 
 Examples:
     >>> opt = CollectionOption(read_only=True, enable_mmap=False)
     >>> print(opt.read_only)
     True
 )pbdoc")
-      .def(py::init<bool, bool>(), py::arg("read_only") = false,
-           py::arg("enable_mmap") = true,
+      .def(py::init([](bool read_only, bool enable_mmap, bool sync_wal) {
+             CollectionOptions opt(read_only, enable_mmap);
+             opt.sync_wal_ = sync_wal;
+             return opt;
+           }),
+           py::arg("read_only") = false, py::arg("enable_mmap") = true,
+           py::arg("sync_wal") = true,
            R"pbdoc(
 Constructs a CollectionOption instance.
 
@@ -2098,7 +2105,12 @@ Args:
         Defaults to False.
     enable_mmap (bool, optional): Enable memory-mapped I/O.
         Defaults to True.
+    sync_wal (bool, optional): fsync the WAL before each write call returns.
+        Defaults to True.
 )pbdoc")
+      .def_property_readonly(
+          "sync_wal",
+          [](const CollectionOptions &self) { return self.sync_wal_; })
       .def_property_readonly(
           "enable_mmap",
           [](const CollectionOptions &self) { return self.enable_mmap_; })
@@ -2110,21 +2122,24 @@ Args:
              return "{"
                     "\"enable_mmap\":" +
                     std::to_string(self.enable_mmap_) +
-                    ", \"read_only\":" + std::to_string(self.read_only_) + "}";
+                    ", \"read_only\":" + std::to_string(self.read_only_) +
+                    ", \"sync_wal\":" + std::to_string(self.sync_wal_) + "}";
            })
       .def(py::pickle(
           [](const CollectionOptions &self) {
             return py::make_tuple(self.read_only_, self.enable_mmap_,
-                                  self.max_buffer_size_);
+                                  self.max_buffer_size_, self.sync_wal_);
           },
           [](py::tuple t) {
-            if (t.size() != 3)
+            // 3-tuples come from builds that predate sync_wal.
+            if (t.size() != 3 && t.size() != 4)
               throw std::runtime_error(
                   "Invalid pickle data for CollectionOptions");
             CollectionOptions obj{};
             obj.read_only_ = t[0].cast<bool>();
             obj.enable_mmap_ = t[1].cast<bool>();
             obj.max_buffer_size_ = t[2].cast<uint32_t>();
+            if (t.size() == 4) obj.sync_wal_ = t[3].cast<bool>();
             return obj;
           }));
 

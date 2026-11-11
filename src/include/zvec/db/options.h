@@ -28,11 +28,17 @@ struct CollectionOptions {
   bool enable_mmap_{true};  // ignored when load collection
   uint32_t max_buffer_size_{
       DEFAULT_MAX_BUFFER_SIZE};  // ignored when read_only=true
+  // fsync the WAL once at the end of every write call (insert / upsert /
+  // update / delete / delete_by_filter) before it returns, so acknowledged
+  // writes survive power loss and OS crashes, not just process crashes.
+  // Disable to trade that guarantee for throughput on small batches.
+  bool sync_wal_{true};
 
   bool operator==(const CollectionOptions &other) const {
     return read_only_ == other.read_only_ &&
            enable_mmap_ == other.enable_mmap_ &&
-           max_buffer_size_ == other.max_buffer_size_;
+           max_buffer_size_ == other.max_buffer_size_ &&
+           sync_wal_ == other.sync_wal_;
   }
 
   bool operator!=(const CollectionOptions &other) const {
@@ -42,10 +48,12 @@ struct CollectionOptions {
   CollectionOptions() = default;
 
   CollectionOptions(bool read_only, bool enable_mmap,
-                    uint32_t max_buffer_size = DEFAULT_MAX_BUFFER_SIZE)
+                    uint32_t max_buffer_size = DEFAULT_MAX_BUFFER_SIZE,
+                    bool sync_wal = true)
       : read_only_(read_only),
         enable_mmap_(enable_mmap),
-        max_buffer_size_(max_buffer_size) {}
+        max_buffer_size_(max_buffer_size),
+        sync_wal_(sync_wal) {}
 };
 
 struct SegmentOptions {

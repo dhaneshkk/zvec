@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "id_map.h"
+#include <cstring>
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/constants.h"
 
@@ -121,11 +122,23 @@ bool IDMap::has(const std::string &key, uint64_t *doc_id) const {
   std::string value;
   auto s = rocksdb_context_.db_->Get(rocksdb_context_.read_opts_, key, &value);
   if (s.ok()) {
+    if (value.size() != sizeof(uint64_t)) {
+      LOG_ERROR("Corrupt IDMap value for key[%s]: %zu bytes, expected %zu",
+                key.c_str(), value.size(), sizeof(uint64_t));
+      if (doc_id) {
+        *doc_id = INVALID_DOC_ID;
+      }
+      return false;
+    }
     if (doc_id) {
-      *doc_id = *(uint64_t *)(value.data());
+      std::memcpy(doc_id, value.data(), sizeof(uint64_t));  // unaligned-safe
     }
     return true;
   } else {
+    if (!s.IsNotFound()) {
+      LOG_ERROR("Failed to get key[%s] from IDMap[%s]: %s", key.c_str(),
+                working_dir_.c_str(), s.ToString().c_str());
+    }
     if (doc_id) {
       *doc_id = INVALID_DOC_ID;
     }

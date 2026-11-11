@@ -182,6 +182,9 @@ class CollectionImpl : public Collection {
 
   Status flush_unsafe();
 
+  // fsync the writing segment's WAL if options_.sync_wal_. Requires write_mtx_.
+  Status sync_wal_unsafe();
+
   Status create();
 
   Status recovery();
@@ -308,7 +311,8 @@ class CollectionImpl : public Collection {
  private:
   std::string path_;
 
-  bool destroyed_{false};
+  // Atomic for the same reason as closed_: path() reads it without a lock.
+  std::atomic<bool> destroyed_{false};
 
   // Atomic because path() is the one accessor that reads it without holding
   // schema_handle_mtx_, while close() writes it under the exclusive lock.
@@ -354,6 +358,10 @@ class CollectionImpl : public Collection {
 
   // writing segment
   Segment::Ptr writing_segment_;
+  // Set when a segment switch sealed writing_segment_ but could not install
+  // its replacement; the next write retries the switch instead of appending
+  // to the sealed segment. Guarded by write_mtx_.
+  bool pending_segment_switch_{false};
   // non-writing segments, sort by doc_id range
   SegmentManager::Ptr segment_manager_;
 
@@ -519,10 +527,18 @@ Status CollectionImpl::destroy() {
   CHECK_DESTROY_RETURN_STATUS(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS(closed_, false);
 
+  // close_unsafe() releases every member even when its flush fails, so mark
+  // the collection closed first: later calls must see Closed, not a null
+  // segment manager.
+  closed_ = true;
   auto s = close_unsafe();
   CHECK_RETURN_STATUS(s);
 
-  ailego::FileHelper::RemoveDirectory(path_.c_str());
+  if (!ailego::FileHelper::RemoveDirectory(path_.c_str())) {
+    return Status::InternalError(
+        "destroy: failed to remove collection path[", path_,
+        "]: ", ailego::FileHelper::GetLastErrorString());
+  }
 
   destroyed_ = true;
 
@@ -1048,6 +1064,14 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
 
     Version new_version = version_manager_->get_current_version();
 
+    // Until the manifest is durable every failure is still fully abortable:
+    // nothing in memory has changed, so only the moved directories (not yet
+    // referenced by any manifest) need to go.
+    auto abort_before_commit = [&](const Status &cause) {
+      cleanup_moved_dirs();
+      return cause;
+    };
+
     for (auto &task : tasks) {
       auto task_info = task->task_info();
 
@@ -1057,30 +1081,48 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
         if (compact_task.output_segment_meta_) {
           s = new_version.add_persisted_segment_meta(
               compact_task.output_segment_meta_);
-          CHECK_RETURN_STATUS(s);
+          if (!s.ok()) return abort_before_commit(s);
           new_version.set_next_segment_id(segment_id_allocator_.load());
         }
 
         for (auto input_segment : compact_task.input_segments_) {
           s = new_version.remove_persisted_segment_meta(input_segment->id());
-          CHECK_RETURN_STATUS(s);
+          if (!s.ok()) return abort_before_commit(s);
         }
       } else if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
         auto create_index_task = std::get<CreateVectorIndexTask>(task_info);
         s = new_version.update_persisted_segment_meta(
             create_index_task.output_segment_meta_);
-        CHECK_RETURN_STATUS(s);
+        if (!s.ok()) return abort_before_commit(s);
       }
     }
 
+    const Version old_version = version_manager_->get_current_version();
     s = version_manager_->apply(new_version);
-    CHECK_RETURN_STATUS(s);
+    if (!s.ok()) return abort_before_commit(s);
 
     s = version_manager_->flush();
-    CHECK_RETURN_STATUS(s);
+    if (!s.ok()) {
+      auto rollback_status = version_manager_->apply(old_version);
+      if (!rollback_status.ok()) {
+        LOG_ERROR("Rolling back the in-memory version failed: %s",
+                  rollback_status.message().c_str());
+      }
+      return abort_before_commit(s);
+    }
 
-    // publish new segments, retire compacted inputs and reload rebuilt
-    // vector indexes
+    // Point of no return: the new manifest is on disk. Bring memory in line
+    // with it as completely as possible instead of stopping at the first
+    // error (which used to leave e.g. both the merged segment and its inputs
+    // visible); report the first failure afterwards.
+    Status first_error;
+    auto note = [&](const Status &st) {
+      if (!st.ok()) {
+        LOG_ERROR("optimize: publishing committed version failed: %s",
+                  st.message().c_str());
+        if (first_error.ok()) first_error = st;
+      }
+    };
     size_t opened_index = 0;
     for (auto &task : tasks) {
       auto task_info = task->task_info();
@@ -1089,26 +1131,28 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
         auto compact_task = std::get<CompactTask>(task_info);
 
         if (compact_task.output_segment_meta_) {
-          if (opened_index >= opened_segments.size()) {
-            return Status::InternalError("opened_segments index out of bounds");
+          if (opened_index < opened_segments.size()) {
+            note(
+                segment_manager_->add_segment(opened_segments[opened_index++]));
+          } else {
+            note(Status::InternalError("opened_segments index out of bounds"));
           }
-          s = segment_manager_->add_segment(opened_segments[opened_index++]);
-          CHECK_RETURN_STATUS(s);
         }
 
         for (auto input_segment : compact_task.input_segments_) {
-          s = segment_manager_->destroy_segment(input_segment->id());
-          CHECK_RETURN_STATUS(s);
+          note(segment_manager_->destroy_segment(input_segment->id()));
         }
       } else if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
         auto create_index_task = std::get<CreateVectorIndexTask>(task_info);
 
-        s = create_index_task.input_segment_->reload_vector_index(
+        note(create_index_task.input_segment_->reload_vector_index(
             *schema_, create_index_task.output_segment_meta_,
             create_index_task.output_vector_indexers_,
-            create_index_task.output_quant_vector_indexers_);
-        CHECK_RETURN_STATUS(s);
+            create_index_task.output_quant_vector_indexers_));
       }
+    }
+    if (!first_error.ok()) {
+      return first_error;
     }
   }
 
@@ -1631,11 +1675,24 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
     results.push_back(s);
   }
 
+  auto sync_status = sync_wal_unsafe();
+  CHECK_RETURN_STATUS_EXPECTED(sync_status);
+
   return results;
 }
 
+Status CollectionImpl::sync_wal_unsafe() {
+  // Requires write_mtx_. One fsync per call keeps the cost per batch, not
+  // per document, while making every acknowledged write durable.
+  if (!options_.sync_wal_) {
+    return Status::OK();
+  }
+  return writing_segment_->sync_wal();
+}
+
 bool CollectionImpl::need_switch_to_new_segment() const {
-  return writing_segment_->doc_count() >= schema_->max_doc_count_per_segment();
+  return pending_segment_switch_ ||
+         writing_segment_->doc_count() >= schema_->max_doc_count_per_segment();
 }
 
 Status CollectionImpl::commit_schema_change_with_new_writing_segment(
@@ -1667,7 +1724,10 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
   if (!s.ok()) {
     new_writing_segment.value()->destroy();
     auto rollback_status = version_manager_->apply(old_version);
-    CHECK_RETURN_STATUS(rollback_status);
+    if (!rollback_status.ok()) {
+      LOG_ERROR("Rolling back the in-memory version failed: %s",
+                rollback_status.message().c_str());
+    }
     return s;
   }
 
@@ -1687,14 +1747,10 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
     return writing_segment_->flush();
   }
 
-  auto s = writing_segment_->dump();
-  CHECK_RETURN_STATUS(s);
-
-  s = segment_manager_->add_segment(writing_segment_);
-  CHECK_RETURN_STATUS(s);
-
-  // when create new segment, segment meta should create a first new block
-  // meta
+  // Ordering: create the replacement first, then seal, then persist the new
+  // manifest, and only then publish in memory. Before, the old segment was
+  // added to segment_manager_ up front, so any later failure left it both
+  // persisted and writing, and every query returned its rows twice.
   auto new_segment = Segment::CreateAndOpen(
       path_, schema == nullptr ? *schema_ : *schema, allocate_segment_id(),
       writing_segment_->meta()->max_doc_id() + 1, id_map_, delete_store_,
@@ -1704,22 +1760,47 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
     return new_segment.error();
   }
 
-  Version version = version_manager_->get_current_version();
+  auto s = writing_segment_->dump();
+  // NOT_SUPPORTED means a previous, failed switch already sealed it.
+  if (!s.ok() && s.code() != StatusCode::NOT_SUPPORTED) {
+    new_segment.value()->destroy();
+    return s;
+  }
+  // From here the old writing segment is sealed: until the switch completes
+  // it must not take new rows.
+  pending_segment_switch_ = true;
+
+  const Version old_version = version_manager_->get_current_version();
+  Version version = old_version;
   auto writing_segment_meta = writing_segment_->meta();
   writing_segment_->remove_writing_forward_block();
   s = version.add_persisted_segment_meta(writing_segment_meta);
-  CHECK_RETURN_STATUS(s);
-
-  writing_segment_ = new_segment.value();
-  version.reset_writing_segment_meta(writing_segment_->meta());
+  if (!s.ok()) {
+    new_segment.value()->destroy();
+    return s;
+  }
+  version.reset_writing_segment_meta(new_segment.value()->meta());
   version.set_next_segment_id(segment_id_allocator_.load());
 
   s = version_manager_->apply(version);
-  CHECK_RETURN_STATUS(s);
-  s = version_manager_->flush();
-  CHECK_RETURN_STATUS(s);
+  if (s.ok()) {
+    s = version_manager_->flush();
+  }
+  if (!s.ok()) {
+    auto rollback_status = version_manager_->apply(old_version);
+    if (!rollback_status.ok()) {
+      LOG_ERROR("Rolling back the in-memory version failed: %s",
+                rollback_status.message().c_str());
+    }
+    new_segment.value()->destroy();
+    return s;
+  }
 
-  return Status::OK();
+  // The manifest is durable; make memory match it.
+  auto sealed_segment = writing_segment_;
+  writing_segment_ = new_segment.value();
+  pending_segment_switch_ = false;
+  return segment_manager_->add_segment(sealed_segment);
 }
 
 Result<WriteResults> CollectionImpl::delete_(
@@ -1739,6 +1820,9 @@ Result<WriteResults> CollectionImpl::delete_(
     results.push_back(s);
   }
 
+  auto sync_status = sync_wal_unsafe();
+  CHECK_RETURN_STATUS_EXPECTED(sync_status);
+
   return results;
 }
 
@@ -1756,30 +1840,38 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
   query.output_fields_ = std::vector<std::string>{};
   query.include_doc_id_ = true;
 
-  // The matched set decides what gets deleted, so it must reflect one
-  // collection state: hold write_mtx_ shared across the scan to exclude
-  // concurrent write batches. Plain queries tolerate a mid-write view and skip
-  // this; delete needs the stronger guarantee.
-  auto ret = [&]() {
-    std::shared_lock<std::shared_mutex> write_lock(write_mtx_);
-    return sql_engine_->execute(schema_, std::move(query),
-                                get_all_segments_unsafe());
-  }();
+  // The matched set decides what gets deleted, so scan and delete under one
+  // exclusive write lock: releasing it in between (as before) let a
+  // concurrent write change the matched rows after they were selected.
+  std::lock_guard write_lock(write_mtx_);
+  auto ret = sql_engine_->execute(schema_, std::move(query),
+                                  get_all_segments_unsafe());
   if (!ret.has_value()) {
     return ret.error();
   }
 
-  // TODO: The granularity of the write_lock is too coarse.
-  std::lock_guard write_lock(write_mtx_);
   for (auto &doc : ret.value()) {
-    Status s = writing_segment_->Delete(doc->doc_id());
+    const uint64_t doc_id = doc->doc_id();
+    if (delete_store_->is_deleted(doc_id)) {
+      continue;  // already gone; not an error for a filter delete
+    }
+    // Pass the primary key so its id-map entry is released with the row.
+    // Before, only the row was marked deleted and the stale key made every
+    // later insert() of it fail with ALREADY_EXISTS.
+    std::string pk = doc->pk();
+    uint64_t mapped_doc_id = INVALID_DOC_ID;
+    if (pk.empty() || !id_map_->has(pk, &mapped_doc_id) ||
+        mapped_doc_id != doc_id) {
+      pk.clear();
+    }
+    Status s = writing_segment_->Delete(doc_id, pk);
     if (!s.ok()) {
-      LOG_ERROR("Delete doc_id: %zu failed", (size_t)doc->doc_id());
+      LOG_ERROR("Delete doc_id: %zu failed", (size_t)doc_id);
       return s;
     }
   }
 
-  return Status::OK();
+  return sync_wal_unsafe();
 }
 
 Result<DocPtrList> CollectionImpl::query(const SearchQuery &query) const {
@@ -2320,7 +2412,8 @@ Status CollectionImpl::recovery() {
       return segment.error();
     }
 
-    segment_manager_->add_segment(segment.value());
+    s = segment_manager_->add_segment(segment.value());
+    CHECK_RETURN_STATUS(s);
   }
 
   seg_options.read_only_ = options_.read_only_;
@@ -2508,7 +2601,8 @@ Status CollectionImpl::create() {
   version.set_delete_snapshot_path_suffix(0);
   version.set_next_segment_id(1);
 
-  version_manager_->apply(version);
+  s = version_manager_->apply(version);
+  CHECK_RETURN_STATUS(s);
   s = version_manager_->flush();
   CHECK_RETURN_STATUS(s);
 

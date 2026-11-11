@@ -162,6 +162,19 @@ class Segment {
   // NOLINTNEXTLINE(readability-identifier-naming): 'delete' is a keyword
   virtual Status Delete(uint64_t g_doc_id) = 0;
 
+  // Deletes the row and, when pk is given and still maps to g_doc_id, the
+  // primary-key mapping too, so the key can be inserted again afterwards.
+  virtual Status Delete(uint64_t g_doc_id, const std::string &pk) {
+    (void)pk;
+    return Delete(g_doc_id);
+  }
+
+  // Makes every WAL record appended so far durable (fsync). Called by the
+  // collection before a write call is acknowledged.
+  virtual Status sync_wal() {
+    return Status::OK();
+  }
+
   virtual Doc::Ptr fetch(uint64_t g_doc_id,
                          const std::optional<std::vector<std::string>>
                              &output_fields = std::nullopt,

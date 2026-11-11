@@ -16,18 +16,30 @@
 #ifndef _MSC_VER
 #include <unistd.h>
 #endif
+#include <algorithm>
+#include <cstring>
 #include <zvec/ailego/hash/crc32c.h>
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/error_code.h"
 #include "db/common/file_helper.h"
 #include "db/common/typedef.h"
 
-#define MAX_RECORD_SIZE 4194304  // 4Mb
+// Upper bound on one WAL record. Enforced on both append and replay: before,
+// only replay checked (at 4 MiB), so a larger record was acknowledged to the
+// caller and then silently ended recovery, dropping it and every later record.
+// Raising the replay limit also lets older WALs holding 4-64 MiB records
+// replay in full.
+#define MAX_RECORD_SIZE (64u * 1024u * 1024u)  // 64 MiB
 
 namespace zvec {
 
 int LocalWalFile::append(std::string &&data) {
   CHECK_STATUS(read_only_, false);
+  if (data.empty() || data.size() > MAX_RECORD_SIZE) {
+    WLOG_ERROR("Wal record size[%zu] out of range (0, %u]", data.size(),
+               (unsigned)MAX_RECORD_SIZE);
+    return -1;
+  }
   WalRecord record;
   record.length_ = data.size();
   record.crc_ = ailego::Crc32c::Hash(
@@ -39,11 +51,13 @@ int LocalWalFile::append(std::string &&data) {
                (size_t)record.length_);
     return -1;
   }
-  // if max_docs_wal_flush_ is 0, no need flush
+  // if max_docs_wal_flush_ is 0, syncing is left to explicit flush() calls
+  // (the collection syncs once per acknowledged write batch).
   if (max_docs_wal_flush_ != 0 && docs_count_ >= max_docs_wal_flush_) {
     if (!file_.flush()) {
       WLOG_ERROR("Wal flush error. docs_count_[%zu] max_docs_wal_flush_[%zu]",
                  (size_t)docs_count_, (size_t)max_docs_wal_flush_);
+      return -1;
     }
     docs_count_ = 0;
   }
@@ -173,31 +187,32 @@ int LocalWalFile::write_record(WalRecord &record) {
   int ret = -1;
 
   std::lock_guard<std::mutex> lock(file_mutex_);
-  do {
-    write_size = file_.write((const void *)&record.length_, LENGTH_SIZE);
-    if (write_size != LENGTH_SIZE) {
-      WLOG_ERROR("Wal write error. record.length_ error write_size[%d]",
-                 write_size);
-      break;
-    }
+  // Write the record as one contiguous buffer and roll back on a short write,
+  // so a transient failure (e.g. ENOSPC) never leaves a torn record in the
+  // middle of the log; replay stops at the first bad record, which would
+  // otherwise hide every record appended after it.
+  std::string buf;
+  buf.resize(LENGTH_SIZE + CRC_SIZE + record.length_);
+  std::memcpy(&buf[0], &record.length_, LENGTH_SIZE);
+  std::memcpy(&buf[LENGTH_SIZE], &record.crc_, CRC_SIZE);
+  std::memcpy(&buf[LENGTH_SIZE + CRC_SIZE], record.content_.data(),
+              record.length_);
 
-    write_size = file_.write((const void *)&record.crc_, CRC_SIZE);
-    if (write_size != CRC_SIZE) {
-      WLOG_ERROR("Wal write error. record.crc_ error write_size[%d]",
-                 write_size);
-      break;
-    }
-
-    write_size =
-        file_.write((const void *)record.content_.data(), record.length_);
-    if (write_size != (int)record.length_) {
-      WLOG_ERROR("Wal write error. record.content_ error write_size[%d]",
-                 write_size);
-      break;
-    }
+  const ssize_t start = file_.offset();
+  write_size = static_cast<int>(file_.write(buf.data(), buf.size()));
+  if (write_size == static_cast<int>(buf.size())) {
     ret = 1;  // write one record success
     docs_count_++;
-  } while (false);
+  } else {
+    WLOG_ERROR("Wal write error. record size[%zu] write_size[%d]", buf.size(),
+               write_size);
+    if (start >= 0) {
+      if (!file_.truncate(static_cast<size_t>(start)) ||
+          !file_.seek(start, ailego::File::Origin::Begin)) {
+        WLOG_ERROR("Wal rollback of torn record at offset[%zd] failed", start);
+      }
+    }
+  }
 
   return ret;
 }
@@ -233,8 +248,12 @@ int LocalWalFile::read_record(WalRecord &record) {
 
     // resize may crash if record.length_ very large
     if (record.length_ <= 0 || record.length_ > MAX_RECORD_SIZE) {
-      WLOG_ERROR("Wal read error. record.length_ value error read_size[%d]",
-                 read_size);
+      WLOG_ERROR(
+          "Wal read error. record.length_[%zu] out of range at offset[%zd]; "
+          "replay stops here and %zu trailing byte(s) are not recovered",
+          (size_t)record.length_, file_.offset(),
+          (size_t)(file_.size() -
+                   std::min<size_t>(file_.size(), file_.offset())));
       break;
     }
 

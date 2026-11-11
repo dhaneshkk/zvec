@@ -119,7 +119,9 @@ class CollectionOption:
     """
 
     def __getstate__(self) -> tuple: ...
-    def __init__(self, read_only: bool = False, enable_mmap: bool = True) -> None:
+    def __init__(
+        self, read_only: bool = False, enable_mmap: bool = True, sync_wal: bool = True
+    ) -> None:
         """
         Constructs a CollectionOption instance.
 
@@ -127,6 +129,8 @@ class CollectionOption:
             read_only (bool, optional): Open collection in read-only mode.
                 Defaults to False.
             enable_mmap (bool, optional): Enable memory-mapped I/O.
+                Defaults to True.
+            sync_wal (bool, optional): fsync the WAL before each write call returns.
                 Defaults to True.
         """
 
@@ -136,6 +140,8 @@ class CollectionOption:
     def enable_mmap(self) -> bool: ...
     @property
     def read_only(self) -> bool: ...
+    @property
+    def sync_wal(self) -> bool: ...
 
 class DiskAnnIndexParam(VectorIndexParam):
     """

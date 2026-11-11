@@ -146,7 +146,12 @@ class SegmentImpl : public Segment,
 
   Status Delete(const std::string &pk) override;
 
-  Status Delete(uint64_t g_doc_id) override;
+  Status Delete(uint64_t g_doc_id) override {
+    return Delete(g_doc_id, std::string());
+  }
+  Status Delete(uint64_t g_doc_id, const std::string &pk) override;
+
+  Status sync_wal() override;
 
   Doc::Ptr fetch(uint64_t g_doc_id,
                  const std::optional<std::vector<std::string>> &output_fields =
@@ -936,61 +941,97 @@ Status SegmentImpl::internal_insert(Doc &doc) {
     CHECK_RETURN_STATUS(s);
   }
 
-  // write idmap
-  auto s = id_map_->upsert(doc.pk_ref(), g_doc_id);
+  // Write the forward row first. The primary-key -> doc_id mapping is only
+  // published once the row and all of its indexes are in place, so a failure
+  // part-way through never leaves the key pointing at a missing or partially
+  // indexed row (and, for upsert/update, never drops the previous version).
+  auto s = memory_store_->insert(doc);
   CHECK_RETURN_STATUS(s);
 
-  // write forward
-  s = memory_store_->insert(doc);
-  CHECK_RETURN_STATUS(s);
+  // From here on the row physically exists in the forward store, so its
+  // bookkeeping must be recorded even if an index write fails; otherwise
+  // doc_ids_ and the block metadata drift out of step with the store.
+  auto record_row = [&]() {
+    auto &mem_block = segment_meta_->writing_forward_block().value();
+    mem_block.max_doc_id_ = g_doc_id;
+    mem_block.doc_count_ = mem_block.doc_count_ + 1;
+    doc_ids_.push_back(g_doc_id);
+  };
+  // A row whose indexes are incomplete is recorded but hidden: marking it
+  // deleted filters any partial index entries out of every query path.
+  auto abandon_row = [&](const Status &cause) {
+    record_row();
+    delete_store_->mark_deleted(g_doc_id);
+    return cause;
+  };
 
   // write scalar index
   s = insert_scalar_indexer(doc);
   if (!s.ok() && s.code() != StatusCode::ALREADY_EXISTS) {
-    return s;
+    return abandon_row(s);
   }
   // write FTS index
   s = insert_fts_indexer(doc);
-  CHECK_RETURN_STATUS(s);
+  if (!s.ok()) {
+    return abandon_row(s);
+  }
   // write vector index
   s = insert_vector_indexer(doc);
   if (!s.ok() && s != Status::AlreadyExists()) {
-    return s;
+    return abandon_row(s);
   }
 
-  auto &mem_block = segment_meta_->writing_forward_block().value();
-  mem_block.max_doc_id_ = g_doc_id;
-  mem_block.doc_count_ = mem_block.doc_count_ + 1;
+  // publish the primary key only after the row is complete
+  s = id_map_->upsert(doc.pk_ref(), g_doc_id);
+  if (!s.ok()) {
+    return abandon_row(s);
+  }
 
-  doc_ids_.push_back(g_doc_id);
-
+  record_row();
   return Status::OK();
 }
 
 Status SegmentImpl::internal_update(Doc &doc) {
-  delete_store_->mark_deleted(doc.doc_id());
-  return internal_insert(doc);
+  // Retire the previous version only after the new one is durable in memory.
+  const uint64_t old_doc_id = doc.doc_id();
+  auto s = internal_insert(doc);
+  CHECK_RETURN_STATUS(s);
+  delete_store_->mark_deleted(old_doc_id);
+  return Status::OK();
 }
 
 Status SegmentImpl::internal_upsert(Doc &doc) {
-  uint64_t g_doc_id;
-  bool exist = id_map_->has(doc.pk_ref(), &g_doc_id);
-  if (exist) {
-    delete_store_->mark_deleted(g_doc_id);
+  uint64_t old_doc_id;
+  bool exist = id_map_->has(doc.pk_ref(), &old_doc_id);
+  auto s = internal_insert(doc);
+  CHECK_RETURN_STATUS(s);
+  if (exist && old_doc_id != doc.doc_id()) {
+    delete_store_->mark_deleted(old_doc_id);
   }
-  return internal_insert(doc);
+  return Status::OK();
 }
 
 Status SegmentImpl::internal_delete(const Doc &doc) {
   delete_store_->mark_deleted(doc.doc_id());
-  id_map_->remove(doc.pk_ref());
+  // Only drop the key mapping if it still refers to this exact row: a WAL
+  // record written by an older build may carry no primary key, and the key
+  // may since have been re-pointed at a newer version.
+  if (!doc.pk_ref().empty()) {
+    uint64_t mapped_doc_id;
+    if (id_map_->has(doc.pk_ref(), &mapped_doc_id) &&
+        mapped_doc_id == doc.doc_id()) {
+      id_map_->remove(doc.pk_ref());
+    }
+  }
   return Status::OK();
 }
 
 Status SegmentImpl::insert(Doc &doc) {
   std::lock_guard lock(seg_mtx_);
 
-  if (id_map_ && id_map_->has(doc.pk_ref())) {
+  uint64_t existing_doc_id;
+  if (id_map_ && id_map_->has(doc.pk_ref(), &existing_doc_id) &&
+      !delete_store_->is_deleted(existing_doc_id)) {
     return Status::AlreadyExists("insert failed: doc_id[", doc.pk_ref(),
                                  "] already exists in collection");
   }
@@ -1007,7 +1048,8 @@ Status SegmentImpl::insert(Doc &doc) {
 Status SegmentImpl::update(Doc &doc) {
   std::lock_guard lock(seg_mtx_);
   uint64_t g_doc_id;
-  if (!id_map_->has(doc.pk_ref(), &g_doc_id)) {
+  if (!id_map_->has(doc.pk_ref(), &g_doc_id) ||
+      delete_store_->is_deleted(g_doc_id)) {
     return Status::NotFound("update failed: doc_id[", doc.pk_ref(),
                             "] not found in collection");
   }
@@ -1058,14 +1100,19 @@ Status SegmentImpl::Delete(const std::string &pk) {
   return internal_delete(mutable_doc);
 }
 
-// Note: Here we have no way to determine if g_doc_id is valid
-Status SegmentImpl::Delete(uint64_t g_doc_id) {
+// The caller passes the primary key of the row when it knows it, so the key
+// mapping is released together with the row (see internal_delete()). Without
+// it, a later insert() of the same key would be rejected as a duplicate.
+Status SegmentImpl::Delete(uint64_t g_doc_id, const std::string &pk) {
   std::lock_guard lock(seg_mtx_);
   if (delete_store_->is_deleted(g_doc_id)) {
     return Status::NotFound("g_doc_id:", g_doc_id, " already deleted");
   }
 
   Doc mutable_doc;
+  if (!pk.empty()) {
+    mutable_doc.set_pk(pk);
+  }
   mutable_doc.set_doc_id(g_doc_id);
   mutable_doc.set_operator(Operator::DELETE);
 
@@ -1074,7 +1121,6 @@ Status SegmentImpl::Delete(uint64_t g_doc_id) {
   CHECK_RETURN_STATUS(s);
   return internal_delete(mutable_doc);
 }
-
 
 Doc::Ptr SegmentImpl::fetch(
     uint64_t g_doc_id,
@@ -1097,8 +1143,10 @@ Doc::Ptr SegmentImpl::fetch(
     LOG_ERROR(
         "g_doc_id[%zu] not found in doc_ids_[%zu], min_doc_id[%zu] "
         "max_doc_id[%zu], meta[%s]",
-        (size_t)g_doc_id, doc_ids_.size(), (size_t)doc_ids_.front(),
-        (size_t)doc_ids_.back(), segment_meta_->to_string_formatted().c_str());
+        (size_t)g_doc_id, doc_ids_.size(),
+        (size_t)(doc_ids_.empty() ? 0 : doc_ids_.front()),
+        (size_t)(doc_ids_.empty() ? 0 : doc_ids_.back()),
+        segment_meta_->to_string_formatted().c_str());
     return nullptr;
   }
 
@@ -4454,6 +4502,17 @@ Status SegmentImpl::open_wal_file() {
 
   LOG_INFO("WAL opened: path[%s], segment[%d], create_new[%d]",
            wal_file_path.c_str(), id(), wal_option.create_new);
+  return Status::OK();
+}
+
+Status SegmentImpl::sync_wal() {
+  std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  if (!wal_file_) {
+    return Status::OK();  // nothing appended since the last block flush
+  }
+  if (wal_file_->flush() != 0) {
+    return Status::InternalError("Failed to sync WAL: segment[", id(), "]");
+  }
   return Status::OK();
 }
 

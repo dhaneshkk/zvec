@@ -54,7 +54,7 @@
 - **Dense + Sparse Vectors**: Support dense and sparse embeddings, multi-vector queries, and a rich selection of [vector index types](https://zvec.org/en/docs/db/concepts/vector-index/#vector-index-types) that scale from memory to disk.
 - **Full-Text Search (FTS)**: Native keyword-based full-text search — query string fields with natural-language or structured expressions.
 - **Hybrid Search**: Fuse vector similarity, full-text search, and structured filters in a single query for precise results.
-- **Durable Storage**: Write-ahead logging (WAL) guarantees persistence — data is never lost, even on process crash or power failure.
+- **Durable Storage**: Write-ahead logging (WAL) is fsynced before every write call returns (`CollectionOption(sync_wal=True)`, the default), so acknowledged writes survive process crashes and power failure. Set `sync_wal=False` to trade that guarantee for throughput.
 - **Concurrent Access**: Multiple processes can read the same collection simultaneously; writes are single-process exclusive.
 - **Runs Anywhere**: As an in-process library, Zvec runs wherever your code runs — notebooks, servers, CLI tools, or even edge devices.
 

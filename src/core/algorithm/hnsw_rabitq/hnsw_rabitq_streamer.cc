@@ -17,6 +17,7 @@
 #include <ailego/internal/cpu_features.h>
 #include <ailego/pattern/defer.h>
 #include <ailego/utility/memory_helper.h>
+#include <zvec/core/interface/constants.h>
 #include "algorithm/hnsw_rabitq/rabitq_reformer.h"
 #include "zvec/ailego/container/params.h"
 #include "zvec/ailego/logger/logger.h"
@@ -173,7 +174,7 @@ int HnswRabitqStreamer::init(const IndexMeta &imeta,
   uint32_t total_bits = 0;
   params.get(PARAM_RABITQ_TOTAL_BITS, &total_bits);
   if (total_bits == 0) {
-    total_bits = kDefaultRabitqTotalBits;
+    total_bits = core_interface::kDefaultRabitqTotalBits;
   }
   if (total_bits < 1 || total_bits > 9) {
     LOG_ERROR("Invalid total_bits: %zu, must be in [1, 9]", (size_t)total_bits);
@@ -274,6 +275,7 @@ int HnswRabitqStreamer::cleanup() {
   check_crc_enabled_ = false;
   filter_same_key_ = false;
   get_vector_enabled_ = false;
+  uses_buffer_pool_ = false;
 
   return 0;
 }
@@ -313,10 +315,12 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
     }
   }
 
+  const bool uses_buffer_pool = stg && stg->vec_buffer_pool() != nullptr;
   int ret = entity_.open(std::move(stg), max_index_size_, check_crc_enabled_);
   if (ret != 0) {
     return ret;
   }
+  uses_buffer_pool_ = uses_buffer_pool;
 
   // Verify ex_bits consistency to avoid quantized data layout mismatch
   if (reformer_->ex_bits() != entity_.ex_bits()) {
@@ -427,6 +431,7 @@ int HnswRabitqStreamer::close() {
   if (ret != 0) {
     return ret;
   }
+  uses_buffer_pool_ = false;
   state_ = STATE_INITED;
 
   return 0;
@@ -505,14 +510,18 @@ IndexStreamer::Context::Pointer HnswRabitqStreamer::create_context() const {
 
 IndexProvider::Pointer HnswRabitqStreamer::create_provider() const {
   LOG_DEBUG("HnswRabitqStreamer create provider");
+  if (ailego_unlikely(state_ != STATE_OPENED)) {
+    LOG_ERROR("Open HnswRabitqStreamer first before creating a provider");
+    return nullptr;
+  }
 
   auto entity = entity_.clone();
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("Clone HnswRabitqEntity failed");
     return nullptr;
   }
-  return Provider::Pointer(
-      new HnswRabitqIndexProvider(meta_, entity, "HnswRabitqStreamer"));
+  return Provider::Pointer(new HnswRabitqIndexProvider(
+      meta_, entity, "HnswRabitqStreamer", uses_buffer_pool_));
 }
 
 int HnswRabitqStreamer::update_context(HnswRabitqContext *ctx) const {

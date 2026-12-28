@@ -16,6 +16,16 @@ on:
         required: false
         type: string
         default: ''
+      build_only:
+        description: 'Only compile libraries and tests to warm caches (skip test/example execution)'
+        required: false
+        type: boolean
+        default: false
+      save_cache:
+        description: 'Allow saving compiler, Arrow, and pip caches (main warmup only)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,6 +44,11 @@ jobs:
             platform: ${{ inputs.platform }}
             arch_flag: ""  # Use appropriate architecture
 
+    env:
+      # Use compiler binary content hash so freshly installed toolchains (e.g.
+      # apt-installed clang) still hit restored ccache entries.
+      CCACHE_COMPILERCHECK: content
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -43,22 +58,73 @@ jobs:
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
+          # Avoid slow/broken Homebrew builds on macOS (especially Intel macOS).
+          install: ${{ runner.os == 'macOS' && 'binary' || 'detect' }}
           key: ${{ inputs.platform }}-${{ inputs.os }}-${{ inputs.compiler || 'gcc' }}
-          max-size: 150M
+          # Keep 2G locally on read-only builds so restored archives are not evicted
+          # mid-build; enforce per-platform upload caps only on main cache warmups.
+          max-size: ${{ !(inputs.save_cache && github.ref == 'refs/heads/main') && '2G' || inputs.platform == 'linux-x64' && '450M' || inputs.platform == 'macos-x64' && '250M' || '350M' }}
+          save: ${{ inputs.save_cache && github.ref == 'refs/heads/main' }}
 
       - name: Set up Python
+        id: setup_python
         uses: actions/setup-python@v7
         with:
           python-version: '3.10'
-          cache: 'pip'
-          cache-dependency-path: 'pyproject.toml'
 
-      - name: Install Clang
-        if: inputs.compiler == 'clang' && runner.os == 'Linux'
+      - name: Compute pip cache directory
+        id: pip_cache_dir
+        run: echo "dir=$(python -m pip cache dir)" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Restore pip cache
+        id: pip_cache_restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.pip_cache_dir.outputs.dir }}
+          key: pip-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('pyproject.toml') }}
+
+      - name: Install Linux toolchain packages
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y clang libomp-dev
+          if [[ "${{ inputs.compiler }}" == "clang" ]]; then
+            sudo apt-get install -y clang libomp-dev lld
+          else
+            sudo apt-get install -y lld
+          fi
         shell: bash
+
+      - name: Compute Arrow cache key
+        id: arrow_rev
+        env:
+          ARROW_PATCH_HASH: ${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}
+        run: |
+          ARROW_SHA=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)
+          echo "sha=${ARROW_SHA}" >> "$GITHUB_OUTPUT"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            CXX_BIN="clang++"
+            SDK_VER=$(xcrun --show-sdk-version)
+          elif [[ "${{ inputs.compiler }}" == "clang" ]]; then
+            CXX_BIN="clang++"
+            SDK_VER="none"
+          else
+            CXX_BIN="g++"
+            SDK_VER="none"
+          fi
+          COMPILER_VER=$("$CXX_BIN" -dumpfullversion -dumpversion 2>/dev/null || "$CXX_BIN" -dumpversion)
+          echo "compiler_ver=${COMPILER_VER}" >> "$GITHUB_OUTPUT"
+          echo "sdk_ver=${SDK_VER}" >> "$GITHUB_OUTPUT"
+          echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
+          echo "ARROW_CACHE_KEY=arrow-v2-${{ inputs.platform }}-${{ inputs.os }}-${{ inputs.compiler || 'gcc' }}-${COMPILER_VER}-sdk${SDK_VER}-Release-${ARROW_PATCH_HASH}-${ARROW_SHA}" >> "$GITHUB_ENV"
+        shell: bash
+
+      - name: Restore prebuilt Apache Arrow
+        id: arrow_cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: ${{ env.ARROW_CACHE_KEY }}
 
       - name: Print CPU info
         if: runner.os == 'Linux'
@@ -100,7 +166,7 @@ jobs:
         shell: bash       
 
       - name: Check CMake subproject integration
-        if: matrix.platform == 'linux-x64'
+        if: matrix.platform == 'linux-x64' && !inputs.build_only
         run: |
           SMOKE_SOURCE="$RUNNER_TEMP/zvec-subproject-smoke"
           SMOKE_BUILD="$RUNNER_TEMP/zvec-subproject-build"
@@ -112,7 +178,7 @@ jobs:
           cmake -S "$SMOKE_SOURCE" -B "$SMOKE_BUILD" -G Ninja \
             -DZVEC_SOURCE_DIR="$GITHUB_WORKSPACE" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TOOLS=OFF \
+            -DBUILD_BENCHMARKS=OFF \
             -DBUILD_C_BINDINGS=OFF \
             -DBUILD_PYTHON_BINDINGS=OFF \
             -DENABLE_WERROR=ON \
@@ -124,25 +190,54 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE"
 
+          BUILD_BENCHMARKS="OFF"
+          if [[ "${{ matrix.platform }}" == "linux-x64" || "${{ matrix.platform }}" == "linux-x64-clang" || "${{ matrix.platform }}" == "macos-arm64" ]]; then
+            BUILD_BENCHMARKS="ON"
+          fi
+
+          LINKER_ARGS=()
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            LINKER_ARGS+=(
+              "--config-settings=cmake.define.CMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld"
+              "--config-settings=cmake.define.CMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld"
+              "--config-settings=cmake.define.CMAKE_MODULE_LINKER_FLAGS=-fuse-ld=lld"
+            )
+          fi
+
+          if [[ "${{ steps.arrow_cache.outputs.cache-hit }}" == "true" ]]; then
+            ARROW_CMAKE_ARG="--config-settings=cmake.define.ZVEC_PREBUILT_ARROW_DIR=${ARROW_CACHE_DIR}"
+          else
+            ARROW_CMAKE_ARG="--config-settings=cmake.define.ZVEC_EXPORT_ARROW_DIR=${ARROW_CACHE_DIR}"
+          fi
+
           CMAKE_GENERATOR="Ninja" \
           CMAKE_BUILD_PARALLEL_LEVEL="$NPROC" \
           python -m pip install -v . \
             --no-build-isolation \
-            --config-settings='cmake.define.BUILD_TOOLS=ON' \
+            --config-settings="cmake.define.BUILD_BENCHMARKS=${BUILD_BENCHMARKS}" \
             --config-settings='cmake.define.ENABLE_WERROR=ON' \
+            "${ARROW_CMAKE_ARG}" \
             --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=ccache' \
             --config-settings='cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=ccache' \
+            "${LINKER_ARGS[@]}" \
             ${{ matrix.arch_flag }}
         shell: bash
 
-      - name: Run C++ Tests
+      - name: Build C++ Tests
         if: matrix.platform != 'macos-x64'
         run: |
           cd "$GITHUB_WORKSPACE/build"
-          cmake --build . --target unittest --parallel $NPROC
+          cmake --build . --target unittest_build --parallel "$NPROC"
         shell: bash
 
-      - name: Run macOS x64 C++ compatibility tests
+      - name: Run C++ Tests
+        if: matrix.platform != 'macos-x64' && !inputs.build_only
+        run: |
+          cd "$GITHUB_WORKSPACE/build"
+          ctest --output-on-failure --parallel "$NPROC"
+        shell: bash
+
+      - name: Build macOS x64 C++ compatibility tests
         if: matrix.platform == 'macos-x64'
         run: |
           test "$(uname -m)" = "x86_64"
@@ -161,18 +256,25 @@ jobs:
           ')
           read -r -a targets <<< "$test_targets"
           cmake --build . --target "${targets[@]}" --parallel "$NPROC"
+        shell: bash
+
+      - name: Run macOS x64 C++ compatibility tests
+        if: matrix.platform == 'macos-x64' && !inputs.build_only
+        run: |
+          cd "$GITHUB_WORKSPACE/build"
+          test_regex='^(shared_api_test|c_api_test|diskann_.*_test)$'
           ctest --output-on-failure --no-tests=error -R "$test_regex" --parallel 1
         shell: bash
 
       - name: Run Python Tests
-        if: matrix.platform != 'macos-x64'
+        if: matrix.platform != 'macos-x64' && !inputs.build_only
         run: |
           cd "$GITHUB_WORKSPACE"
           python -m pytest python/tests/
         shell: bash
 
       - name: Run macOS x64 Python compatibility smoke test
-        if: matrix.platform == 'macos-x64'
+        if: matrix.platform == 'macos-x64' && !inputs.build_only
         run: |
           cd "$GITHUB_WORKSPACE"
           python -X faulthandler -c \
@@ -181,13 +283,13 @@ jobs:
         shell: bash
 
       - name: Run required macOS x64 DiskAnn lifecycle tests
-        if: matrix.platform == 'macos-x64'
+        if: matrix.platform == 'macos-x64' && !inputs.build_only
         run: |
           python -m pytest python/tests/test_collection_diskann.py -n 2 -v
         shell: bash
 
       - name: Diagnose macOS x64 Python native crash
-        if: failure() && matrix.platform == 'macos-x64'
+        if: failure() && matrix.platform == 'macos-x64' && !inputs.build_only
         run: |
           echo "Recent macOS crash reports:"
           find "$HOME/Library/Logs/DiagnosticReports" \
@@ -204,6 +306,7 @@ jobs:
         shell: bash
 
       - name: Run C++ Examples
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE/examples/c++"
           mkdir build && cd build
@@ -214,12 +317,11 @@ jobs:
           ./db-example
           ./core-example
           ./ailego-example
-          if [[ "${{ runner.os }}" == "macOS" ]]; then
-            ./diskann-core-example
-          fi
+          ./diskann-core-example
         shell: bash
 
       - name: Run C Examples
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE/examples/c"
           mkdir build && cd build
@@ -243,7 +345,7 @@ jobs:
       # this step asserts it so a silent probe regression fails CI.
       # ------------------------------------------------------------------ #
       - name: Verify io_uring backend is active
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !inputs.build_only
         run: |
           uname -r
           python -c "
@@ -261,7 +363,7 @@ jobs:
       # re-run tests so the libaio fallback path is genuinely exercised.
       # ------------------------------------------------------------------ #
       - name: Install libaio runtime and disable io_uring
-        if: matrix.platform == 'linux-x64'
+        if: matrix.platform == 'linux-x64' && !inputs.build_only
         run: |
           sudo apt-get update -y
           # libaio1t64 on Ubuntu 24.04+ (t64 transition), libaio1 on older
@@ -279,8 +381,8 @@ jobs:
           "
         shell: bash
 
-      - name: Run DiskAnn C++ Tests
-        if: matrix.platform != 'macos-x64'
+      - name: Run DiskAnn C++ Tests (w/ libaio)
+        if: matrix.platform == 'linux-x64' && !inputs.build_only
         run: |
           cd "$GITHUB_WORKSPACE/build"
           ctest -R diskann --output-on-failure --parallel $NPROC
@@ -288,7 +390,7 @@ jobs:
         shell: bash
 
       - name: Run DiskAnn Python Tests (w/ libaio)
-        if: matrix.platform == 'linux-x64'
+        if: matrix.platform == 'linux-x64' && !inputs.build_only
         run: |
           cd "$GITHUB_WORKSPACE"
           python -m pytest python/tests/test_collection_diskann.py -v
@@ -299,7 +401,7 @@ jobs:
       # so the final synchronous pread() fallback is exercised too.
       # ------------------------------------------------------------------ #
       - name: Remove libaio (force pread fallback)
-        if: matrix.platform == 'linux-x64'
+        if: matrix.platform == 'linux-x64' && !inputs.build_only
         run: |
           sudo apt-get remove -y libaio1t64 libaio1 2>/dev/null || \
             sudo apt-get remove -y libaio1t64 || \
@@ -314,8 +416,37 @@ jobs:
         shell: bash
 
       - name: Run DiskAnn C++ Tests (w/ pread)
-        if: matrix.platform == 'linux-x64'
+        if: matrix.platform == 'linux-x64' && !inputs.build_only
         run: |
           cd "$GITHUB_WORKSPACE/build"
           ctest -R diskann --output-on-failure --parallel $NPROC
         shell: bash
+
+      - name: Trim ccache before upload
+        if: ${{ success() && inputs.save_cache && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          ccache --cleanup
+          ccache --show-stats
+
+      - name: Save prebuilt Apache Arrow cache
+        if: >-
+          success() &&
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.arrow_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: ${{ env.ARROW_CACHE_KEY }}
+
+      - name: Save pip cache
+        if: >-
+          success() &&
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.pip_cache_restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.pip_cache_dir.outputs.dir }}
+          key: pip-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('pyproject.toml') }}

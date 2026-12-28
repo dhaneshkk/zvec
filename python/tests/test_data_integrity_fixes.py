@@ -18,6 +18,8 @@
 * WAL records larger than the replay limit were acknowledged, then ended
   crash recovery early, silently dropping them and every later write.
 * CollectionOption gained ``sync_wal`` (fsync before a write call returns).
+* delete_by_filter() released its lock between scan and delete, so a concurrent
+  write could make it stop part-way with NOT_FOUND.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ import pickle
 import subprocess
 import sys
 import textwrap
+import threading
 
 import pytest
 import zvec
@@ -73,9 +76,10 @@ def _codes(results) -> list:
 
 def test_reinsert_after_delete_by_filter(tmp_path):
     c = zvec.create_and_open(path=str(tmp_path / "c"), schema=_schema())
-    assert _codes(c.insert([_doc("k1"), _doc("k2"), _doc("k3", tag=2)])) == [
-        StatusCode.OK
-    ] * 3
+    assert (
+        _codes(c.insert([_doc("k1"), _doc("k2"), _doc("k3", tag=2)]))
+        == [StatusCode.OK] * 3
+    )
 
     c.delete_by_filter("tag = 1")
     assert c.stats.doc_count == 1
@@ -152,6 +156,58 @@ def test_sync_wal_option_roundtrip():
     assert "sync_wal" in repr(opt)
     restored = pickle.loads(pickle.dumps(opt))
     assert restored.sync_wal is False
+    assert restored.wal_sync_interval_ms == 1000
+
+    both = pickle.loads(
+        pickle.dumps(CollectionOption(wal_sync_interval_ms=0, sync_wal=False))
+    )
+    assert (both.wal_sync_interval_ms, both.sync_wal) == (0, False)
+
+
+@pytest.mark.parametrize(
+    ("state", "interval", "sync_wal"),
+    [
+        ((False, True, 1024), 1000, True),
+        ((False, True, 1024, False), 1000, False),  # sync_wal, no interval yet
+        ((False, True, 1024, 250), 250, True),  # interval, no sync_wal
+    ],
+)
+def test_options_pickled_by_older_builds(state, interval, sync_wal):
+    opt = CollectionOption.__new__(CollectionOption)
+    opt.__setstate__(state)
+    assert opt.wal_sync_interval_ms == interval
+    assert opt.sync_wal is sync_wal
+
+
+def test_delete_by_filter_with_concurrent_writes(tmp_path):
+    c = zvec.create_and_open(
+        path=str(tmp_path / "c"),
+        schema=_schema(),
+        option=CollectionOption(sync_wal=False),
+    )
+    keys = [f"k{i}" for i in range(200)]
+    c.insert([_doc(k) for k in keys])
+    stop = threading.Event()
+    errors = []
+
+    def rewrite():
+        while not stop.is_set():
+            bad = [r for r in c.upsert([_doc(k) for k in keys]) if not r.ok()]
+            if bad:
+                errors.append(bad[0].message())
+
+    writer = threading.Thread(target=rewrite)
+    writer.start()
+    try:
+        for _ in range(100):
+            c.delete_by_filter("tag = 1")  # used to raise NOT_FOUND
+    finally:
+        stop.set()
+        writer.join()
+    assert errors == []
+    c.delete_by_filter("tag = 1")
+    assert c.stats.doc_count == 0
+    assert _codes(c.insert([_doc(k) for k in keys])) == [StatusCode.OK] * len(keys)
 
 
 @pytest.mark.parametrize("sync_wal", [True, False])
@@ -161,9 +217,7 @@ def test_writes_work_with_either_sync_mode(tmp_path, sync_wal):
         schema=_schema(),
         option=CollectionOption(sync_wal=sync_wal),
     )
-    assert _codes(c.insert([_doc(f"k{i}") for i in range(10)])) == [
-        StatusCode.OK
-    ] * 10
+    assert _codes(c.insert([_doc(f"k{i}") for i in range(10)])) == [StatusCode.OK] * 10
     assert _codes(c.upsert([_doc("k0", tag=7)])) == [StatusCode.OK]
     assert _codes(c.delete(["k1"])) == [StatusCode.OK]
     assert c.stats.doc_count == 9

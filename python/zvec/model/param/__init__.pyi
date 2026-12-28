@@ -111,6 +111,11 @@ class CollectionOption:
             Default is False.
         enable_mmap (bool): Whether to use memory-mapped I/O for data files.
             Default is True.
+        wal_sync_interval_ms (int): Periodic WAL fsync interval in milliseconds.
+            Zero disables periodic fsync. Positive values enable it. Ignored when
+            read_only=True. Default is 1000 (1 second).
+        sync_wal (bool): Fsync the WAL before each write call returns, so
+            acknowledged writes survive power loss. Default is True.
 
     Examples:
         >>> opt = CollectionOption(read_only=True, enable_mmap=False)
@@ -120,7 +125,11 @@ class CollectionOption:
 
     def __getstate__(self) -> tuple: ...
     def __init__(
-        self, read_only: bool = False, enable_mmap: bool = True, sync_wal: bool = True
+        self,
+        read_only: bool = False,
+        enable_mmap: bool = True,
+        wal_sync_interval_ms: int = 1000,
+        sync_wal: bool = True,
     ) -> None:
         """
         Constructs a CollectionOption instance.
@@ -130,7 +139,9 @@ class CollectionOption:
                 Defaults to False.
             enable_mmap (bool, optional): Enable memory-mapped I/O.
                 Defaults to True.
-            sync_wal (bool, optional): fsync the WAL before each write call returns.
+            wal_sync_interval_ms (int, optional): Periodic WAL fsync interval in
+                milliseconds. 0 disables periodic fsync. Defaults to 1000.
+            sync_wal (bool, optional): Fsync the WAL before each write call returns.
                 Defaults to True.
         """
 
@@ -142,6 +153,8 @@ class CollectionOption:
     def read_only(self) -> bool: ...
     @property
     def sync_wal(self) -> bool: ...
+    @property
+    def wal_sync_interval_ms(self) -> int: ...
 
 class DiskAnnIndexParam(VectorIndexParam):
     """
@@ -236,6 +249,10 @@ class DiskAnnQueryParam(QueryParam):
         type (IndexType): Always ``IndexType.DISKANN``.
         list_size (int): Beam-search candidate list size used at query time.
             Higher values improve recall but increase latency. Default is 300.
+        radius (float): Search radius for range queries. Default is 0.0 (disabled).
+        is_linear (bool): Whether to force brute-force linear search. Default is False.
+        is_using_refiner (bool): Whether to refine query results. Default is False.
+        scale_factor (float): Refine candidate multiplier. Default is 10.
 
     Examples:
         >>> params = DiskAnnQueryParam(list_size=20)
@@ -244,7 +261,15 @@ class DiskAnnQueryParam(QueryParam):
     """
 
     def __getstate__(self) -> tuple: ...
-    def __init__(self, list_size: typing.SupportsInt = 300) -> None:
+    def __init__(
+        self,
+        list_size: typing.SupportsInt = 300,
+        *,
+        radius: typing.SupportsFloat = 0.0,
+        is_linear: bool = False,
+        is_using_refiner: bool = False,
+        scale_factor: typing.SupportsFloat = 10.0,
+    ) -> None:
         """
 
         Constructs a DiskAnnQueryParam instance.
@@ -253,6 +278,11 @@ class DiskAnnQueryParam(QueryParam):
             list_size (int, optional): Beam-search candidate list size during
                 graph search. Higher values improve recall at the cost of latency.
                 Defaults to 300.
+            radius (float, optional): Search radius for range queries. Default is 0.0 (disabled).
+            is_linear (bool, optional): Force brute-force linear search. Default is False.
+            is_using_refiner (bool, optional): Refine query results. Default is False.
+            scale_factor (float, optional): Refine candidate multiplier. Default is 10.
+                Ignored when is_using_refiner is False.
         """
 
     def __repr__(self) -> str: ...
@@ -510,7 +540,8 @@ class HnswRabitqIndexParam(VectorIndexParam):
     Attributes:
         metric_type (MetricType): Distance metric used for similarity computation.
             Default is ``MetricType.IP`` (inner product).
-        total_bits (int): Total bits for RabitQ quantization. Default is 7.
+        total_bits (int): Bits for RabitQ quantization, from 1 to 9.
+            Default is 7; 0 also selects the default of 7 bits.
         num_clusters (int): Number of clusters for RabitQ. Default is 16.
         m (int): Number of bi-directional links created for every new element
             during construction. Higher values improve accuracy but increase
@@ -566,7 +597,7 @@ class HnswRabitqIndexParam(VectorIndexParam):
     @property
     def total_bits(self) -> int:
         """
-        int: Total bits for RabitQ quantization.
+        int: RabitQ bits (1 to 9); 0 selects the default of 7 bits.
         """
 
     @property
@@ -662,7 +693,7 @@ class IvfRabitqIndexParam(VectorIndexParam):
     @property
     def total_bits(self) -> int:
         """
-        int: Total bits for RaBitQ quantization.
+        int: RaBitQ bits (1 to 9); 0 selects the default of 7 bits.
         """
 
     @property
@@ -712,7 +743,7 @@ class IVFIndexParam(VectorIndexParam):
         metric_type (MetricType): Distance metric used for similarity computation.
             Default is ``MetricType.IP`` (inner product).
         n_list (int): Number of clusters (inverted lists) to partition the dataset into.
-            Default is 10.
+            Default is 1024.
         n_iters (int): Number of iterations for k-means clustering during index training.
             Higher values yield more stable centroids. Default is 10.
         use_soar (bool): Whether to enable SOAR (Scalable Optimized Adaptive Routing)
@@ -737,7 +768,7 @@ class IVFIndexParam(VectorIndexParam):
     def __init__(
         self,
         metric_type: zvec._zvec.typing.MetricType = ...,
-        n_list: typing.SupportsInt = 10,
+        n_list: typing.SupportsInt = 1024,
         n_iters: typing.SupportsInt = 10,
         use_soar: bool = False,
         quantize_type: zvec._zvec.typing.QuantizeType = ...,
@@ -749,7 +780,7 @@ class IVFIndexParam(VectorIndexParam):
         Args:
             metric_type (MetricType, optional): Distance metric. Defaults to MetricType.IP.
             n_list (int, optional): Number of inverted lists (clusters).
-                Defaults to 10.
+                Defaults to 1024.
             n_iters (int, optional): Number of k-means iterations during training.
                 Defaults to 10.
             use_soar (bool, optional): Enable SOAR optimization. Defaults to False.
@@ -798,6 +829,8 @@ class IVFQueryParam(QueryParam):
             Default is 10.
         radius (float): Search radius for range queries. Default is 0.0.
         is_linear (bool): Force linear search. Default is False.
+        is_using_refiner (bool): Whether to refine candidates. Default is False.
+        scale_factor (float): Refine candidate multiplier. Default is 10.
 
     Examples:
         >>> params = IVFQueryParam(nprobe=20)
@@ -811,6 +844,9 @@ class IVFQueryParam(QueryParam):
         nprobe: typing.SupportsInt = 10,
         is_using_refiner: bool = False,
         scale_factor: typing.SupportsFloat = 10.0,
+        *,
+        radius: typing.SupportsFloat = 0.0,
+        is_linear: bool = False,
     ) -> None:
         """
         Constructs an IVFQueryParam instance.
@@ -820,6 +856,8 @@ class IVFQueryParam(QueryParam):
                 Higher values improve accuracy. Defaults to 10.
             is_using_refiner (bool, optional): Whether to refine. Default is False.
             scale_factor (float, optional): Refine candidate multiplier. Default is 10.
+            radius (float, optional): Search radius for range queries. Default is 0.0.
+            is_linear (bool, optional): Force linear search. Default is False.
         """
 
     def __repr__(self) -> str: ...
@@ -991,8 +1029,8 @@ class FtsIndexParam(IndexParam):
         tokenizer_name (str): Name of the tokenizer (one of "standard", "ngram",
             "jieba", "whitespace").
             Default is "standard".
-        filters (list[str]): List of token filter names applied after tokenization.
-            Supported filters are "lowercase", "ascii_folding", and "stemmer".
+        filters (list[str]): List of token filter names applied in order after tokenization.
+            Supported filters are "code", "lowercase", "ascii_folding", and "stemmer".
             Default is ["lowercase"].
         extra_params (str): Additional tokenizer/filter parameters as an empty
             string or JSON object string. Supported keys are grouped by component:
@@ -1048,7 +1086,7 @@ class FtsIndexParam(IndexParam):
         Args:
             tokenizer_name (str, optional): Tokenizer name. Defaults to "standard".
             filters (list[str], optional): Token filter names. Supports
-                "lowercase", "ascii_folding", and "stemmer". Defaults to
+                "code", "lowercase", "ascii_folding", and "stemmer". Defaults to
                 ["lowercase"].
             extra_params (str, optional): Extra tokenizer/filter parameters as an
                 empty string or JSON object string. Supported keys:
@@ -1237,7 +1275,7 @@ class InvertIndexParam(IndexParam):
     def __getstate__(self) -> tuple: ...
     def __init__(
         self,
-        enable_range_optimization: bool = False,
+        enable_range_optimization: bool = True,
         enable_extended_wildcard: bool = False,
     ) -> None:
         """
@@ -1245,7 +1283,7 @@ class InvertIndexParam(IndexParam):
 
         Args:
             enable_range_optimization (bool, optional): If True, enables range query
-                optimization for the invert index. Defaults to False.
+                optimization for the invert index. Defaults to True.
             enable_extended_wildcard (bool, optional): If True, enables extended wildcard
                 search including suffix and infix patterns. Defaults to False.
         """
@@ -1400,6 +1438,10 @@ class SegmentOption:
         bool: Whether the segment is read-only.
         """
 
+    @property
+    def wal_sync_interval_ms(self) -> int:
+        """WAL sync interval inherited from the collection."""
+
 class QuantizerParam:
     """
 
@@ -1407,6 +1449,7 @@ class QuantizerParam:
 
     This class is only needed when customizing quantizer behavior (e.g., enabling
     random rotation). It can be omitted for default quantization settings.
+    Quantizer settings must be valid even when PQ or rotation is disabled.
 
     Attributes:
         enable_rotate (bool): Whether to apply random rotation before INT8/INT4
@@ -1433,11 +1476,15 @@ class QuantizerParam:
         Constructs a QuantizerParam instance.
 
         Args:
-            num_chunk (int): PQ subquantizers; default 8.
+            num_chunk (int): Positive number of PQ subquantizers; default 8.
+                For PQ, must not exceed dimension. PQ4 also requires dimension
+                divisible by this value.
             num_bits (int): PQ bits per code, 4 or 8; default 8.
             fast_scan (bool): Packed IVF PQ4 scan; default False.
-            opq_iter (int): OPQ iterations; default 5.
+            opq_iter (int): OPQ iterations; default 5. Must be positive even
+                when rotation is disabled.
             opq_pq_iter (int): PQ iterations per OPQ iteration; default 4.
+                Must be positive even when rotation is disabled.
             enable_rotate (bool, optional): Whether to apply random rotation
                 before INT8/INT4 quantization, or learned OPQ for PQ. Defaults to False.
         """

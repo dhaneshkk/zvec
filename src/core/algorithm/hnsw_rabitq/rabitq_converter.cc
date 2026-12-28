@@ -19,8 +19,10 @@
 #include <zvec/ailego/container/params.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/utility/string_helper.h>
+#include <zvec/core/interface/constants.h>
 #include "ailego/pattern/defer.h"
 #include "algorithm/hnsw_rabitq/rabitq_reformer.h"
+#include "utility/ordinal_access_holder.h"
 #include "zvec/core/framework/index_cluster.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/framework/index_factory.h"
@@ -59,7 +61,7 @@ int RabitqConverter::init(const IndexMeta &meta, const ailego::Params &params) {
   uint32_t total_bits = 0;
   params.get(PARAM_RABITQ_TOTAL_BITS, &total_bits);
   if (total_bits == 0) {
-    total_bits = kDefaultRabitqTotalBits;
+    total_bits = core_interface::kDefaultRabitqTotalBits;
   }
   if (total_bits < 1 || total_bits > 9) {
     LOG_ERROR("Invalid total_bits: %zu, must be in [1, 9]", (size_t)total_bits);
@@ -69,7 +71,7 @@ int RabitqConverter::init(const IndexMeta &meta, const ailego::Params &params) {
 
   params.get(PARAM_RABITQ_NUM_CLUSTERS, &num_clusters_);
   if (num_clusters_ == 0) {
-    num_clusters_ = kDefaultNumClusters;
+    num_clusters_ = core_interface::kDefaultHnswRabitqNumClusters;
   }
 
   if (ex_bits_ > 8) {
@@ -145,14 +147,19 @@ int RabitqConverter::train(IndexHolder::Pointer holder,
            vector_count);
   auto sampler = std::make_shared<SampleIndexFeatures<CompactIndexFeatures>>(
       meta_, sample_count);
-  auto iter = holder->create_iterator();
-  if (!iter) {
-    LOG_ERROR("Create iterator error");
-    return IndexError_Runtime;
+  IndexHolder::Iterator::Pointer iter;
+  if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+      iter_ret != 0) {
+    LOG_ERROR("Create iterator error, ret=%d", iter_ret);
+    return iter_ret;
   }
   for (; iter->is_valid(); iter->next()) {
-    sampler->emplace(iter->data());
+    const void *data = iter->data();
+    if (int status = iter->status(); status != 0) return status;
+    if (!data) return IndexError_ReadData;
+    sampler->emplace(data);
   }
+  if (int status = iter->status(); status != 0) return status;
 
   // Holder is not needed, cleanup it.
   holder.reset();

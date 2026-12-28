@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -202,8 +203,37 @@ class TestConfig:
 # ----------------------------
 # Collection DDL Test Case
 # ----------------------------
+def test_sync_wal_requires_writable_open_collection(tmp_path, collection_schema):
+    path = str(tmp_path / "wal")
+    writer = zvec.create_and_open(path, collection_schema)
+    writer.close()
+    with pytest.raises(ValueError, match="closed"):
+        writer.sync_wal()
+
+    reader = zvec.open(path, CollectionOption(read_only=True))
+    try:
+        with pytest.raises(ValueError, match="read-only"):
+            reader.sync_wal()
+    finally:
+        reader.close()
+
+
 @pytest.mark.usefixtures("test_collection")
 class TestCollectionDDL:
+    @pytest.mark.parametrize(
+        "collection_option", [CollectionOption(wal_sync_interval_ms=0)]
+    )
+    def test_sync_wal(self, test_collection: Collection, single_doc):
+        path = Path(test_collection.path)
+        assert test_collection.option.wal_sync_interval_ms == 0
+        test_collection.sync_wal()
+        test_collection.insert(single_doc)
+        wal_files = list(path.glob("*/*.wal"))
+        assert wal_files
+        test_collection.sync_wal()
+        assert all(wal.exists() for wal in wal_files)
+        assert test_collection.fetch(single_doc.id)[single_doc.id].id == single_doc.id
+
     def test_collection_stats(self, test_collection: Collection):
         assert test_collection.stats is not None
         stats = test_collection.stats
@@ -241,7 +271,7 @@ class TestCollectionIndexDDL:
 
         index_param = field_schema.index_param
         assert index_param.type == IndexType.INVERT
-        assert index_param.enable_range_optimization is False
+        assert index_param.enable_range_optimization is True
         assert index_param.enable_extended_wildcard is False
 
     def test_drop_index(self, test_collection: Collection):
@@ -252,7 +282,7 @@ class TestCollectionIndexDDL:
         assert field_schema.name == "name"
         index_param = field_schema.index_param
         assert index_param.type == IndexType.INVERT
-        assert index_param.enable_range_optimization is False
+        assert index_param.enable_range_optimization is True
         assert index_param.enable_extended_wildcard is False
 
         # drop
@@ -275,7 +305,7 @@ class TestCollectionIndexDDL:
 
         index_param = field_schema.index_param
         assert index_param.type == IndexType.INVERT
-        assert index_param.enable_range_optimization is False
+        assert index_param.enable_range_optimization is True
         assert index_param.enable_extended_wildcard is False
 
     def test_drop_index(self, test_collection: Collection):
@@ -286,7 +316,7 @@ class TestCollectionIndexDDL:
         assert field_schema.name == "name"
         index_param = field_schema.index_param
         assert index_param.type == IndexType.INVERT
-        assert index_param.enable_range_optimization is False
+        assert index_param.enable_range_optimization is True
         assert index_param.enable_extended_wildcard is False
 
         # drop
@@ -418,7 +448,9 @@ class TestCollectionColumnDDL:
 @pytest.mark.usefixtures("test_collection")
 class TestCollectionOptimize:
     def test_collection_optimize(self, test_collection: Collection):
+        assert test_collection.cancel_optimize() is False
         test_collection.optimize(option=OptimizeOption())
+        assert test_collection.cancel_optimize() is False
 
 
 # ----------------------------

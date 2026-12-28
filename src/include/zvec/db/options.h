@@ -21,6 +21,7 @@
 namespace zvec {
 
 const uint32_t DEFAULT_MAX_BUFFER_SIZE = 64 * 1024 * 1024;  // 64M
+constexpr uint32_t DEFAULT_WAL_SYNC_INTERVAL_MS = 1000;
 
 struct CollectionOptions {
   // Pending WAL records require a writable open and close before read-only.
@@ -28,16 +29,20 @@ struct CollectionOptions {
   bool enable_mmap_{true};  // ignored when load collection
   uint32_t max_buffer_size_{
       DEFAULT_MAX_BUFFER_SIZE};  // ignored when read_only=true
-  // fsync the WAL once at the end of every write call (insert / upsert /
+  // Zero disables periodic WAL sync. Explicit sync and checkpoints still run.
+  uint32_t wal_sync_interval_ms_{DEFAULT_WAL_SYNC_INTERVAL_MS};
+  // Sync the WAL once at the end of every write call (insert / upsert /
   // update / delete / delete_by_filter) before it returns, so acknowledged
   // writes survive power loss and OS crashes, not just process crashes.
-  // Disable to trade that guarantee for throughput on small batches.
+  // When false, up to wal_sync_interval_ms_ of acknowledged writes can be
+  // lost in exchange for throughput on small batches.
   bool sync_wal_{true};
 
   bool operator==(const CollectionOptions &other) const {
     return read_only_ == other.read_only_ &&
            enable_mmap_ == other.enable_mmap_ &&
            max_buffer_size_ == other.max_buffer_size_ &&
+           wal_sync_interval_ms_ == other.wal_sync_interval_ms_ &&
            sync_wal_ == other.sync_wal_;
   }
 
@@ -47,12 +52,15 @@ struct CollectionOptions {
 
   CollectionOptions() = default;
 
-  CollectionOptions(bool read_only, bool enable_mmap,
-                    uint32_t max_buffer_size = DEFAULT_MAX_BUFFER_SIZE,
-                    bool sync_wal = true)
+  CollectionOptions(
+      bool read_only, bool enable_mmap,
+      uint32_t max_buffer_size = DEFAULT_MAX_BUFFER_SIZE,
+      uint32_t wal_sync_interval_ms = DEFAULT_WAL_SYNC_INTERVAL_MS,
+      bool sync_wal = true)
       : read_only_(read_only),
         enable_mmap_(enable_mmap),
         max_buffer_size_(max_buffer_size),
+        wal_sync_interval_ms_(wal_sync_interval_ms),
         sync_wal_(sync_wal) {}
 };
 
@@ -60,6 +68,7 @@ struct SegmentOptions {
   bool read_only_;
   bool enable_mmap_;
   uint32_t max_buffer_size_{DEFAULT_MAX_BUFFER_SIZE};
+  uint32_t wal_sync_interval_ms_{DEFAULT_WAL_SYNC_INTERVAL_MS};
 };
 
 struct CreateIndexOptions {

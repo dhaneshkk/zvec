@@ -13,6 +13,7 @@
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "tests/test_util.h"
+#include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec::core;
 using namespace zvec::ailego;
@@ -66,7 +67,7 @@ TEST_F(HnswStreamerTest, MaxDegreeIsNeighborCountNotSerializedBytes) {
 }
 
 TEST_F(HnswStreamerTest, LegacyReadsReleaseStorageBeforeThreadExit) {
-  auto &memory_pool = MemoryLimitPool::get_instance();
+  auto &memory_pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
   memory_pool.init(64UL * 1024 * 1024);
   const auto initial_pages = memory_pool.stats().page_used;
   auto storage = IndexFactory::CreateStorage("BufferStorage");
@@ -138,7 +139,8 @@ TEST_F(HnswStreamerTest, BufferPruningUsesOriginalProviderVectors) {
     mutable std::vector<uint64_t> requested_keys;
   };
 
-  MemoryLimitPool::get_instance().init(64UL * 1024UL * 1024UL);
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL * 1024UL *
+                                                         1024UL);
   auto storage = IndexFactory::CreateStorage("BufferStorage");
   ASSERT_NE(nullptr, storage);
   ASSERT_EQ(0, storage->init(Params()));
@@ -221,7 +223,8 @@ TEST_F(HnswStreamerTest, BufferPruningUsesOriginalProviderVectors) {
 }
 
 TEST_F(HnswStreamerTest, BufferSearchDispatchReusesContextAcrossVisitModes) {
-  MemoryLimitPool::get_instance().init(2 * 1024UL * 1024UL * 1024UL);
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(2 * 1024UL * 1024UL *
+                                                         1024UL);
   constexpr uint32_t kDocCount = 128;
   const std::string path = dir_ + "SearchDispatch";
   Params params;
@@ -273,8 +276,8 @@ TEST_F(HnswStreamerTest, BufferSearchDispatchReusesContextAcrossVisitModes) {
     vector[j] = 64.1f;
   }
 
-  const bool expect_block =
-      zvec::ailego::internal::CpuFeatures::static_flags_.AVX2;
+  SearchHeap expected_pool;
+  expected_pool.reset_pool(kDocCount, 16);
   for (const auto mode :
        {VisitFilter::ByteMap, VisitFilter::BitMap, VisitFilter::BloomFilter}) {
     SCOPED_TRACE(static_cast<int>(mode));
@@ -293,11 +296,12 @@ TEST_F(HnswStreamerTest, BufferSearchDispatchReusesContextAcrossVisitModes) {
       ASSERT_EQ(0, read_streamer->search_impl(vector.data(), qmeta, ctx));
       EXPECT_EQ(mode, hnsw_ctx->visit_filter().get_mode());
       hnsw_ctx->search_heap().dispatch([&](auto &active) {
-        using Heap = std::decay_t<decltype(active)>;
-        EXPECT_EQ(filtered, (std::is_same_v<Heap, TopkHeap>));
-        EXPECT_EQ(!filtered && expect_block, (std::is_same_v<Heap, BlockHeap>));
-        EXPECT_EQ(!filtered && !expect_block,
-                  (std::is_same_v<Heap, LinearPool<float>>));
+        if (filtered) {
+          EXPECT_EQ(typeid(TopkHeap), typeid(active));
+        } else {
+          expected_pool.dispatch(
+              [&](auto &pool) { EXPECT_EQ(typeid(pool), typeid(active)); });
+        }
       });
       const std::vector<uint64_t> expected =
           filtered ? std::vector<uint64_t>{63, 66, 62}
@@ -316,7 +320,8 @@ TEST_F(HnswStreamerTest, BufferSearchDispatchReusesContextAcrossVisitModes) {
 }
 
 TEST_F(HnswStreamerTest, TestHnswSearch) {
-  MemoryLimitPool::get_instance().init(2 * 1024UL * 1024UL * 1024UL);
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(2 * 1024UL * 1024UL *
+                                                         1024UL);
   IndexStreamer::Pointer write_streamer =
       IndexFactory::CreateStreamer("HnswStreamer");
   ASSERT_TRUE(write_streamer != nullptr);
@@ -515,7 +520,8 @@ TEST_F(HnswStreamerTest, TestHnswSearch) {
 }
 
 TEST_F(HnswStreamerTest, TestHnswSearchBuffer) {
-  MemoryLimitPool::get_instance().init(2 * 1024UL * 1024UL * 1024UL);
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(2 * 1024UL * 1024UL *
+                                                         1024UL);
   IndexStreamer::Pointer write_streamer =
       IndexFactory::CreateStreamer("HnswStreamer");
   ASSERT_TRUE(write_streamer != nullptr);
@@ -639,7 +645,8 @@ TEST_F(HnswStreamerTest, TestHnswSearchBuffer) {
 }
 
 TEST_F(HnswStreamerTest, TestWideMConcurrentBuildBuffer) {
-  MemoryLimitPool::get_instance().init(512UL * 1024UL * 1024UL);
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(512UL * 1024UL *
+                                                         1024UL);
   auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
   ASSERT_NE(nullptr, streamer);
 
@@ -713,7 +720,8 @@ TEST_F(HnswStreamerTest, TestWideMConcurrentBuildBuffer) {
 }
 
 TEST_F(HnswStreamerTest, TestHnswSearchBufferMMap) {
-  MemoryLimitPool::get_instance().init(2 * 1024UL * 1024UL * 1024UL);
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(2 * 1024UL * 1024UL *
+                                                         1024UL);
   IndexStreamer::Pointer write_streamer =
       IndexFactory::CreateStreamer("HnswStreamer");
   ASSERT_TRUE(write_streamer != nullptr);

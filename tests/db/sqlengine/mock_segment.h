@@ -320,8 +320,9 @@ class MockSegment : public Segment {
     return Status::OK();
   }
 
-  TablePtr fetch(const std::vector<std::string> &columns,
-                 const std::vector<int> &indices) const override {
+  arrow::Result<TablePtr> fetch(
+      const std::vector<std::string> &columns,
+      const std::vector<int> &indices) const override {
     std::string s = "";
     for (auto i : indices) {
       s += std::to_string(i);
@@ -333,17 +334,32 @@ class MockSegment : public Segment {
 
     auto res = TakeRowsByIndices(table, indices);
     if (!res.ok()) {
-      LOG_ERROR("Take error: %s", res.status().ToString().c_str());
-      return nullptr;
+      return res.status();
     }
     LOG_INFO("Take: %s", res.ValueOrDie()->ToString().c_str());
     return res.MoveValueUnsafe();
   }
 
-  ExecBatchPtr fetch(const std::vector<std::string> &columns,
-                     int segment_doc_id) const override {
-    LOG_ERROR("Not implemented");
-    return nullptr;
+  arrow::Result<ExecBatchPtr> fetch(const std::vector<std::string> &columns,
+                                    int segment_doc_id) const override {
+    return arrow::Status::NotImplemented("Mock segment row fetch");
+  }
+
+  // The mock proves no buffer ownership: always per-candidate fetch.
+  arrow::Result<ForwardReadState> prepare_forward_read(
+      const std::vector<std::string> &columns, bool) override {
+    ARROW_ASSIGN_OR_RAISE(auto table, CreateTable(1000));
+    arrow::FieldVector fields;
+    for (const auto &name : columns) {
+      auto field = table->schema()->GetFieldByName(name);
+      if (!field) {
+        return arrow::Status::Invalid("Unknown forward column: ", name);
+      }
+      fields.push_back(std::move(field));
+    }
+    return ForwardReadState{arrow::schema(std::move(fields)),
+                            static_cast<uint64_t>(table->num_rows()), nullptr,
+                            nullptr};
   }
 
   static std::string get_column_names(const std::vector<std::string> &columns) {
@@ -405,18 +421,21 @@ class MockSegment : public Segment {
 
   Status add_column(FieldSchema::Ptr column_schema,
                     const std::string &expression,
-                    const AddColumnOptions &options) override {
+                    const AddColumnOptions &options,
+                    PreparedColumnChange * = nullptr) override {
     return Status::InternalError();
   }
 
   Status alter_column(const std::string &column_name,
                       const FieldSchema::Ptr &new_column_schema,
-                      const AlterColumnOptions &options) override {
+                      const AlterColumnOptions &options,
+                      PreparedColumnChange * = nullptr) override {
     return Status::InternalError();
   }
 
 
-  Status drop_column(const std::string &column_name) override {
+  Status drop_column(const std::string &column_name,
+                     PreparedColumnChange * = nullptr) override {
     return Status::OK();
   }
 
@@ -425,7 +444,9 @@ class MockSegment : public Segment {
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) override {
+          *quant_vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr,
+      std::atomic<bool> *stop_flag = nullptr) override {
     return Status::OK();
   }
 
@@ -435,14 +456,17 @@ class MockSegment : public Segment {
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) override {
+          *quant_vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr,
+      std::atomic<bool> *stop_flag = nullptr) override {
     return Status::OK();
   }
 
   Status drop_vector_index(
       const std::string &column, SegmentMeta::Ptr *new_segmnet_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *vector_indexers) override {
+          *vector_indexers,
+      UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
 
@@ -464,16 +488,18 @@ class MockSegment : public Segment {
     return true;
   }
 
-  Status create_scalar_index(
-      const std::vector<std::string> &columns,
-      const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) override {
+  Status create_scalar_index(const std::vector<std::string> &columns,
+                             const IndexParams::Ptr &index_params,
+                             SegmentMeta::Ptr *new_segment_meta,
+                             InvertedIndexer::Ptr *new_scalar_indexer,
+                             UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
 
   Status drop_scalar_index(const std::vector<std::string> &columns,
                            SegmentMeta::Ptr *new_segment_meta,
-                           InvertedIndexer::Ptr *new_scalar_indexer) override {
+                           InvertedIndexer::Ptr *new_scalar_indexer,
+                           UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
 
@@ -492,13 +518,15 @@ class MockSegment : public Segment {
   Status create_fts_index(const std::string &column,
                           const IndexParams::Ptr &index_params,
                           SegmentMeta::Ptr *new_segment_meta,
-                          FtsIndexer::Ptr *output_fts_indexer) override {
+                          FtsIndexer::Ptr *output_fts_indexer,
+                          UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
 
   Status drop_fts_index(const std::string &column,
                         SegmentMeta::Ptr *new_segment_meta,
-                        FtsIndexer::Ptr *output_fts_indexer) override {
+                        FtsIndexer::Ptr *output_fts_indexer,
+                        UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
 
@@ -510,7 +538,7 @@ class MockSegment : public Segment {
     return Status::OK();
   }
 
-  Status update(Doc &doc) override {
+  Status update(Doc &doc, uint64_t previous_id) override {
     return Status::OK();
   }
 
@@ -551,6 +579,10 @@ class MockSegment : public Segment {
   }
 
   Status flush() override {
+    return Status::OK();
+  }
+
+  Status sync_wal() override {
     return Status::OK();
   }
 

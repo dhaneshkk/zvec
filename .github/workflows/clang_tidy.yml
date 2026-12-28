@@ -49,21 +49,34 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang-tidy=1:18.0-59~exp2 cmake ninja-build libomp-dev
 
-      - name: Setup ccache
+      - name: Compute Arrow cache key
+        id: arrow_rev
         if: steps.changed_files.outputs.any_changed == 'true'
-        uses: hendrikmuhs/ccache-action@v1.2
+        run: |
+          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          COMPILER_VER=$(g++ -dumpfullversion -dumpversion 2>/dev/null || g++ -dumpversion)
+          echo "compiler_ver=${COMPILER_VER}" >> "$GITHUB_OUTPUT"
+          echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
+
+      - name: Restore prebuilt Apache Arrow
+        id: arrow_restore
+        if: steps.changed_files.outputs.any_changed == 'true'
+        uses: actions/cache/restore@v6
         with:
-          key: clang-tidy
-          max-size: 500M
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: arrow-v2-linux-x64-ubuntu-24.04-gcc-${{ steps.arrow_rev.outputs.compiler_ver }}-sdknone-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
 
       - name: Configure CMake and export compile commands
         if: steps.changed_files.outputs.any_changed == 'true'
         run: |
+          ARROW_ARG=()
+          if [ "${{ steps.arrow_restore.outputs.cache-hit }}" = "true" ]; then
+            ARROW_ARG=("-DZVEC_PREBUILT_ARROW_DIR=$ARROW_CACHE_DIR")
+          fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DBUILD_TOOLS=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            -DBUILD_BENCHMARKS=ON \
+            "${ARROW_ARG[@]}"
 
       - name: Filter changed files against compile_commands.json
         id: tidy_files
@@ -129,36 +142,10 @@ jobs:
           echo "=== Files skipped by clang-tidy ==="
           printf '%s\n' "${{ steps.tidy_files.outputs.skipped_files }}"
 
-      - name: Compute submodule commits hash
-        id: submodule_hash
-        if: steps.changed_files.outputs.any_changed == 'true'
-        run: |
-          hash=$(git submodule status --recursive | awk '{print $1}' | sort | sha256sum | awk '{print $1}')
-          echo "value=${hash}" >> "$GITHUB_OUTPUT"
-
-      - name: Restore generated headers cache
-        id: cache_headers
-        if: steps.changed_files.outputs.any_changed == 'true'
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            build/external
-            build/thirdparty
-          key: clang-tidy-headers-${{ runner.os }}-${{ hashFiles('thirdparty/**/*.cmake', 'thirdparty/**/CMakeLists.txt', 'thirdparty/**/*.patch') }}-${{ steps.submodule_hash.outputs.value }}
-
       - name: Build generated headers only
-        if: steps.tidy_files.outputs.any_tidy_files == 'true' && steps.cache_headers.outputs.cache-hit != 'true'
+        if: steps.tidy_files.outputs.any_tidy_files == 'true'
         run: |
           ninja -C build clang_tidy_deps
-
-      - name: Save generated headers cache
-        if: steps.tidy_files.outputs.any_tidy_files == 'true' && steps.cache_headers.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            build/external
-            build/thirdparty
-          key: clang-tidy-headers-${{ runner.os }}-${{ hashFiles('thirdparty/**/*.cmake', 'thirdparty/**/CMakeLists.txt', 'thirdparty/**/*.patch') }}-${{ steps.submodule_hash.outputs.value }}
 
       - name: Run clang-tidy on changed files (parallel)
         if: steps.tidy_files.outputs.any_tidy_files == 'true'

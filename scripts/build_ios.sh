@@ -61,7 +61,7 @@ cmake \
     -DCMAKE_OSX_SYSROOT="$SDK_PATH" \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
     -DBUILD_PYTHON_BINDINGS=OFF \
-    -DBUILD_TOOLS=OFF \
+    -DBUILD_BENCHMARKS=OFF \
     -DCMAKE_INSTALL_PREFIX="./install" \
     -DIOS=ON \
     ../
@@ -109,7 +109,7 @@ sys.exit(1)
     xcrun simctl install "$DEVICE_ID" "$APP"
     set +e
     for attempt in 1 2 3; do
-      xcrun simctl launch --console "$DEVICE_ID" "$BUNDLE_ID" 2>&1 | tee /tmp/${TEST_NAME}.log
+      xcrun simctl launch --console-pty "$DEVICE_ID" "$BUNDLE_ID" 2>&1 | tee /tmp/${TEST_NAME}.log
       LAUNCH_EXIT=${PIPESTATUS[0]}
       if ! grep -q "unknown to FrontBoard" /tmp/${TEST_NAME}.log; then
         break

@@ -23,8 +23,10 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/ailego/utility/time_helper.h>
+#include <zvec/core/interface/constants.h>
 #include "algorithm/hnsw_rabitq/rabitq_converter.h"
 #include "algorithm/hnsw_rabitq/rabitq_params.h"
+#include "utility/ordinal_access_holder.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/framework/index_factory.h"
 #include "zvec/core/framework/index_memory.h"
@@ -86,16 +88,24 @@ int BuildIvfRabitqData(const std::shared_ptr<IvfRabitqReformer> &reformer,
                 holder->dimension(), dimension);
       return IndexError_Mismatch;
     }
-    auto iter = holder->create_iterator();
-    while (iter && iter->is_valid()) {
+    IndexHolder::Iterator::Pointer iter;
+    if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+        iter_ret != 0) {
+      LOG_ERROR("Failed to create iterator of holder, ret=%d", iter_ret);
+      return iter_ret;
+    }
+    while (iter->is_valid()) {
+      const uint64_t key = iter->key();
+      const auto *data = static_cast<const float *>(iter->data());
+      if (int status = iter->status(); status != 0) return status;
+      if (!data) return IndexError_ReadData;
       IvfRabitqVectorEntry entry;
-      entry.key = iter->key();
-      entry.owned_data.assign(
-          static_cast<const float *>(iter->data()),
-          static_cast<const float *>(iter->data()) + dimension);
+      entry.key = key;
+      entry.owned_data.assign(data, data + dimension);
       all_vectors.push_back(std::move(entry));
       iter->next();
     }
+    if (int status = iter->status(); status != 0) return status;
   }
 
   all_vectors.reserve(all_vectors.size() + extra_vectors.size());
@@ -316,7 +326,8 @@ int IvfRabitqBuilder::init(const IndexMeta &meta,
   meta_ = meta;
   params_ = params;
 
-  int configured_nlist = static_cast<int>(kDefaultIvfRabitqNlist);
+  int configured_nlist =
+      static_cast<int>(core_interface::kDefaultIvfRabitqNumLists);
   if (params.get(PARAM_IVF_RABITQ_NLIST, &configured_nlist) &&
       configured_nlist <= 0) {
     LOG_ERROR("Invalid nlist=%d, must be greater than 0", configured_nlist);
@@ -326,7 +337,7 @@ int IvfRabitqBuilder::init(const IndexMeta &meta,
 
   params.get(PARAM_RABITQ_TOTAL_BITS, &total_bits_);
   if (total_bits_ == 0) {
-    total_bits_ = kDefaultRabitqTotalBits;
+    total_bits_ = core_interface::kDefaultRabitqTotalBits;
   }
   if (total_bits_ < 1 || total_bits_ > 9) {
     LOG_ERROR("Invalid total_bits=%zu, must be in [1, 9]", (size_t)total_bits_);

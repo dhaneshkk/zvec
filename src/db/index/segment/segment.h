@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -25,6 +27,8 @@
 #include <zvec/db/options.h>
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
+#include "db/common/constants.h"
+#include "db/common/unpublished_artifact_guard.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/inverted_column/inverted_column_indexer.h"
@@ -35,6 +39,7 @@
 #include "db/index/common/id_map.h"
 #include "db/index/common/meta.h"
 #include "db/index/common/version_manager.h"
+#include "db/index/segment/forward_read_view.h"
 #include "db/index/storage/base_forward_store.h"
 
 namespace zvec {
@@ -44,6 +49,26 @@ class CombinedRecordBatchReader;
 class Segment {
  public:
   using Ptr = std::shared_ptr<Segment>;
+
+  // How one query reads forward columns. A null view selects locked
+  // Segment::fetch. Schema and row count are captured together with it.
+  struct ForwardReadState {
+    std::shared_ptr<arrow::Schema> schema;
+    uint64_t num_rows{0};
+    ForwardReadView::Ptr view;
+    // Sealed IPC only, when requested: same results as get_filter() without a
+    // per-candidate segment lock. The delete bitmap is still read live.
+    // Null selects get_filter().
+    IndexFilter::Ptr deletion_filter;
+  };
+
+  // Captures how a query reads `columns` per candidate. Sealed IPC segments
+  // return an owning view over columns prepared at open/seal/DDL; writing,
+  // Parquet and segments whose preparation failed return a null view (locked
+  // fetch, which reads live rows and must be protected from close/DDL).
+  // `with_deletion` also requests deletion_filter.
+  virtual arrow::Result<ForwardReadState> prepare_forward_read(
+      const std::vector<std::string> &columns, bool with_deletion) = 0;
 
   static Result<Ptr> CreateAndOpen(const std::string &path,
                                    const CollectionSchema &schema,
@@ -78,23 +103,61 @@ class Segment {
 
   virtual bool has_record() = 0;
 
+  // True when dump() has already persisted a seal marker on at least one
+  // column indexer, so the segment cannot accept further writes.
+  virtual bool has_sealed_indexer() const {
+    return false;
+  }
+
+  // True after dump() has completed sealing all indexers for this segment.
+  virtual bool is_dumped() const {
+    return false;
+  }
+
   // ---- Schema and index mutation -----------------------------------------
+  // Deferred column DDL handle for Prepare -> Commit -> Disarm -> Publish ->
+  // Retire. Prepared state owns unpublished artifacts until disarm() is called.
+  struct PreparedColumnChange {
+    SegmentMeta::Ptr meta;
+    std::function<void()> disarm;
+    std::function<void()> publish;
+    std::function<void()> rebuild_read_state;
+    std::function<void()> release_handles;
+    std::function<void()> retire;
+  };
+
+  virtual Status check_add_column_block_id_headroom(
+      const FieldSchema::Ptr & /*column_schema*/) const {
+    return Status::OK();
+  }
+
+  virtual Status check_alter_column_block_id_headroom(
+      const std::string & /*column_name*/,
+      const FieldSchema::Ptr & /*new_column_schema*/) const {
+    return Status::OK();
+  }
+
   virtual Status add_column(FieldSchema::Ptr column_schema,
                             const std::string &expression,
-                            const AddColumnOptions &options) = 0;
+                            const AddColumnOptions &options,
+                            PreparedColumnChange *prepared = nullptr) = 0;
 
   virtual Status alter_column(const std::string &column_name,
                               const FieldSchema::Ptr &new_column_schema,
-                              const AlterColumnOptions &options) = 0;
+                              const AlterColumnOptions &options,
+                              PreparedColumnChange *prepared = nullptr) = 0;
 
-  virtual Status drop_column(const std::string &column_name) = 0;
+  virtual Status drop_column(const std::string &column_name,
+                             PreparedColumnChange * = nullptr) = 0;
 
   virtual Status create_all_vector_indexes(
       int concurrency, SegmentMeta::Ptr *new_segment_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) = 0;
+          *quant_vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr,
+      std::atomic<bool> *stop_flag = nullptr) = 0;
 
   virtual Status create_vector_index(
       const std::string &column, const IndexParams::Ptr &index_params,
@@ -102,12 +165,15 @@ class Segment {
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) = 0;
+          *quant_vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr,
+      std::atomic<bool> *stop_flag = nullptr) = 0;
 
   virtual Status drop_vector_index(
       const std::string &column, SegmentMeta::Ptr *new_segment_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *vector_indexers) = 0;
+          *vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status reload_vector_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
@@ -125,25 +191,28 @@ class Segment {
   virtual Status create_scalar_index(
       const std::vector<std::string> &columns,
       const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) = 0;
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status drop_scalar_index(
       const std::vector<std::string> &columns,
       SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) = 0;
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status reload_scalar_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
       const InvertedIndexer::Ptr &scalar_indexer) = 0;
 
-  virtual Status create_fts_index(const std::string &column,
-                                  const IndexParams::Ptr &index_params,
-                                  SegmentMeta::Ptr *new_segment_meta,
-                                  FtsIndexer::Ptr *output_fts_indexer) = 0;
+  virtual Status create_fts_index(
+      const std::string &column, const IndexParams::Ptr &index_params,
+      SegmentMeta::Ptr *new_segment_meta, FtsIndexer::Ptr *output_fts_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
-  virtual Status drop_fts_index(const std::string &column,
-                                SegmentMeta::Ptr *new_segment_meta,
-                                FtsIndexer::Ptr *output_fts_indexer) = 0;
+  virtual Status drop_fts_index(
+      const std::string &column, SegmentMeta::Ptr *new_segment_meta,
+      FtsIndexer::Ptr *output_fts_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status reload_fts_index(const CollectionSchema &schema,
                                   const SegmentMeta::Ptr &segment_meta,
@@ -154,7 +223,7 @@ class Segment {
 
   virtual Status upsert(Doc &doc) = 0;
 
-  virtual Status update(Doc &doc) = 0;
+  virtual Status update(Doc &doc, uint64_t previous_id = INVALID_DOC_ID) = 0;
 
   // NOLINTNEXTLINE(readability-identifier-naming): 'delete' is a keyword
   virtual Status Delete(const std::string &pk) = 0;
@@ -162,29 +231,32 @@ class Segment {
   // NOLINTNEXTLINE(readability-identifier-naming): 'delete' is a keyword
   virtual Status Delete(uint64_t g_doc_id) = 0;
 
-  // Deletes the row and, when pk is given and still maps to g_doc_id, the
-  // primary-key mapping too, so the key can be inserted again afterwards.
-  virtual Status Delete(uint64_t g_doc_id, const std::string &pk) {
-    (void)pk;
-    return Delete(g_doc_id);
-  }
-
-  // Makes every WAL record appended so far durable (fsync). Called by the
-  // collection before a write call is acknowledged.
-  virtual Status sync_wal() {
-    return Status::OK();
-  }
-
   virtual Doc::Ptr fetch(uint64_t g_doc_id,
                          const std::optional<std::vector<std::string>>
                              &output_fields = std::nullopt,
                          bool include_vector = true) = 0;
 
-  virtual TablePtr fetch(const std::vector<std::string> &columns,
-                         const std::vector<int> &segment_doc_ids) const = 0;
+  // Explicit-status document reads: distinguish a missing key (OK(nullptr))
+  // from a budget refusal or other storage error.
+  virtual Result<Doc::Ptr> fetch_doc_result(
+      uint64_t g_doc_id,
+      const std::optional<std::vector<std::string>> &output_fields =
+          std::nullopt,
+      bool include_vector = true) {
+    return fetch(g_doc_id, output_fields, include_vector);
+  }
 
-  virtual ExecBatchPtr fetch(const std::vector<std::string> &columns,
-                             int segment_doc_id) const = 0;
+  // Query reads must distinguish an exhausted budget from other failures.
+  virtual arrow::Result<TablePtr> fetch(
+      const std::vector<std::string> &columns,
+      const std::vector<int> &segment_doc_ids) const = 0;
+
+  virtual arrow::Result<ExecBatchPtr> fetch(
+      const std::vector<std::string> &columns, int segment_doc_id) const = 0;
+
+  arrow::Result<std::shared_ptr<arrow::RecordBatch>> fetch_record_batch(
+      const std::vector<std::string> &columns,
+      const std::vector<int> &segment_doc_ids) const;
 
   // Valid only while the owning collection is open read-only. Computed by
   // Open after recovery, before queries can run; not maintained for writes.
@@ -229,15 +301,48 @@ class Segment {
 
   // ---- Persistence and lifecycle -----------------------------------------
   virtual Status flush() = 0;
+  virtual Status sync_wal() = 0;
 
   virtual Status dump() = 0;
 
   // Drops the writing forward block under the exclusive segment lock. Callers
   // must use this instead of meta()->remove_writing_forward_block(): readers
   // copy that block out of the meta, so an unlocked reset can free it mid-copy.
+  // Also prepares the sealed read state.
   virtual void remove_writing_forward_block() = 0;
 
   virtual Status destroy() = 0;
+
+  // Results correspond to input global IDs, including duplicates and missing
+  // rows. Implementations may retain the single-row path for other layouts.
+  virtual DocPtrList fetch_batch(const std::vector<uint64_t> &doc_ids,
+                                 const std::optional<std::vector<std::string>>
+                                     &output_fields = std::nullopt,
+                                 bool include_vector = true) {
+    DocPtrList docs;
+    docs.reserve(doc_ids.size());
+    for (auto id : doc_ids) {
+      docs.push_back(fetch(id, output_fields, include_vector));
+    }
+    return docs;
+  }
+
+  virtual Result<DocPtrList> fetch_batch_result(
+      const std::vector<uint64_t> &doc_ids,
+      const std::optional<std::vector<std::string>> &output_fields =
+          std::nullopt,
+      bool include_vector = true) {
+    DocPtrList docs;
+    docs.reserve(doc_ids.size());
+    for (auto id : doc_ids) {
+      auto doc = fetch_doc_result(id, output_fields, include_vector);
+      if (!doc.has_value()) {
+        return tl::make_unexpected(doc.error());
+      }
+      docs.push_back(std::move(doc.value()));
+    }
+    return docs;
+  }
 };
 
 }  // namespace zvec

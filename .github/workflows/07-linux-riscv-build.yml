@@ -45,6 +45,7 @@ jobs:
         with:
           key: linux-riscv64-${{ runner.os }}-gcc
           max-size: 150M
+          save: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build from source
         run: |
@@ -54,12 +55,19 @@ jobs:
           cmake -S . -B build \
             -G "Unix Makefiles" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TOOLS=ON \
+            -DBUILD_BENCHMARKS=ON \
             -DBUILD_PYTHON_BINDINGS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           make -C build -j"$NPROC"
         shell: bash
+
+      - name: Trim ccache before upload
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          ccache --cleanup
+          ccache --show-stats
 
       - name: Archive entire workspace
         run: |
@@ -112,6 +120,7 @@ jobs:
         with:
           key: linux-riscv64-${{ runner.os }}-gcc
           max-size: 150M
+          save: false
 
       - name: Reconfigure build directory
         run: |
@@ -119,7 +128,7 @@ jobs:
           cmake -S . -B build \
             -G "Unix Makefiles" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TOOLS=ON \
+            -DBUILD_BENCHMARKS=ON \
             -DBUILD_PYTHON_BINDINGS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
@@ -165,8 +174,9 @@ jobs:
           echo "$($PYTHON -c 'import site; print(site.USER_BASE)')/bin" >> "$GITHUB_PATH"
         shell: bash
 
-      - name: Cache pip
-        uses: actions/cache@v6
+      - name: Restore pip cache
+        id: pip_cache_restore
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/pip
           key: linux-riscv64-${{ runner.os }}-pip-${{ hashFiles('pyproject.toml') }}
@@ -197,6 +207,7 @@ jobs:
         with:
           key: linux-riscv64-${{ runner.os }}-gcc
           max-size: 150M
+          save: false
 
       - name: Reconfigure build directory
         run: |
@@ -204,7 +215,7 @@ jobs:
           cmake -S . -B build \
             -G "Unix Makefiles" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TOOLS=ON \
+            -DBUILD_BENCHMARKS=ON \
             -DBUILD_PYTHON_BINDINGS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -220,7 +231,7 @@ jobs:
           CMAKE_BUILD_PARALLEL_LEVEL="$NPROC" \
           $PYTHON -m pip install -v . \
             --no-build-isolation \
-            --config-settings='cmake.define.BUILD_TOOLS="ON"' \
+            --config-settings='cmake.define.BUILD_BENCHMARKS="ON"' \
             --config-settings='cmake.define.ENABLE_WERROR=ON' \
             --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=ccache' \
             --config-settings='cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=ccache'
@@ -231,6 +242,16 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           $PYTHON -m pytest python/tests/
         shell: bash
+
+      - name: Save pip cache
+        if: >-
+          success() &&
+          github.ref == 'refs/heads/main' &&
+          steps.pip_cache_restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/pip
+          key: linux-riscv64-${{ runner.os }}-pip-${{ hashFiles('pyproject.toml') }}
 
   cpp-examples:
     name: C++ Examples
@@ -270,6 +291,7 @@ jobs:
         with:
           key: linux-riscv64-${{ runner.os }}-gcc
           max-size: 150M
+          save: false
 
       - name: Run C++ Examples
         run: |
@@ -323,6 +345,7 @@ jobs:
         with:
           key: linux-riscv64-${{ runner.os }}-gcc
           max-size: 150M
+          save: false
 
       - name: Run C Examples
         run: |

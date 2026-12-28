@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <filesystem>
+#include <system_error>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/export.h>
@@ -27,6 +29,17 @@ class ZVEC_AILEGO_API File {
  public:
   //! Native Handle in OS
   typedef FileHelper::NativeHandle NativeHandle;
+
+  struct Identity {
+    uint64_t volume{0};
+    uint64_t file{0};
+    bool valid{false};
+
+    bool operator==(const Identity &other) const {
+      return valid && other.valid && volume == other.volume &&
+             file == other.file;
+    }
+  };
 
   //! Invalid Handle
   static constexpr NativeHandle InvalidHandle = (NativeHandle)(-1);
@@ -84,14 +97,71 @@ class ZVEC_AILEGO_API File {
     return native_handle_;
   }
 
+  Identity identity() const {
+    return Identify(native_handle_);
+  }
+
+  //! True only if one handle query confirms both identity and zero length.
+  bool matches_empty_file(const Identity &expected) const;
+
+  static Identity Identify(NativeHandle handle);
+  static Identity IdentifyPath(const std::string &path);
+  //! Safe for rollback guards. Missing or replaced names need no more cleanup.
+  static bool DeleteIfSame(const std::string &path,
+                           const Identity &identity) noexcept;
+  //! Use -1 for an ordinary path, or an open parent directory on POSIX.
+  static bool DeleteIfSameAt(int dir_fd, const std::string &path,
+                             const Identity &identity,
+                             bool directory = false) noexcept;
+
   //! Create a local file
   bool create(const char *path, size_t size, bool direct);
+
+  //! Create an empty file only when the path is unused.
+  bool create_exclusive(const char *path);
+
+  // Only scratch files need a name and a directory anchor during admission.
+  struct TemporaryPath {
+    TemporaryPath() = default;
+    TemporaryPath(const TemporaryPath &) = delete;
+    TemporaryPath &operator=(const TemporaryPath &) = delete;
+    std::string path;
+    int parent_fd{-1};
+    Identity identity;
+#if !defined(_WIN32)
+    std::string directory;
+    Identity directory_identity;
+    ~TemporaryPath() {
+      if (parent_fd >= 0) UnlinkTemporary(*this, true);
+    }
+#endif
+  };
+
+  //! Create exclusive scratch storage. Keep the owner through all reopens.
+  //! On failure a fresh owner and scratch can be reused. creation_started
+  //! distinguishes failures after creating the private directory or file.
+  bool create_temporary(std::filesystem::path parent, TemporaryPath &scratch,
+                        std::error_code &error,
+                        bool *creation_started = nullptr);
+  //! Detach after opening the I/O channels. Retry on teardown before close.
+  void detach_temporary(TemporaryPath &scratch, bool final_attempt) noexcept;
 
   //! Open a local file
   bool open(const char *path, bool rdonly, bool direct);
 
+  //! Open relative to an anchor, or use an ordinary path for -1.
+  bool open_at(int dir_fd, const char *path, bool rdonly, bool direct);
+
+#if !defined(_WIN32)
+  //! Create an empty file relative to an open directory descriptor.
+  bool create_exclusive_at(int dir_fd, const char *path);
+#endif
+
   //! Close the local file
   void close();
+
+  //! Consume the handle and report deferred errors from the final close.
+  bool close_checked();
 
   //! Reset the file
   void reset();
@@ -161,9 +231,15 @@ class ZVEC_AILEGO_API File {
     return File::MemoryMap(native_handle_, off, len, opts);
   }
 
-  //! Map a region of file into memory
+  //! Map a region of file into memory. Ordinary mappings accept arbitrary
+  //! byte offsets. Use TryMemoryUnmapFile with the original offset to release
+  //! a file view whose offset may be unaligned.
   static void *MemoryMap(NativeHandle handle, ssize_t off, size_t len,
                          int opts);
+
+  //! Bytes covered by an ordinary file mapping after native alignment.
+  //! Returns zero for an empty or unrepresentable extent.
+  static size_t MemoryMapFootprint(size_t offset, size_t len);
 
   //! Map an anonymous region into memory
   static void *MemoryMap(size_t len, int opts);
@@ -174,6 +250,11 @@ class ZVEC_AILEGO_API File {
 
   //! Unmap a mapping region
   static void MemoryUnmap(void *addr, size_t len);
+  // Report success before callers refund mapped-backing RSS ownership.
+  static bool TryMemoryUnmap(void *addr, size_t len);
+
+  //! Unmap the logical address and length returned for a given file offset.
+  static bool TryMemoryUnmapFile(void *addr, size_t len, size_t offset);
 
   //! Synchronize a memory map
   static bool MemoryFlush(void *addr, size_t len);
@@ -302,6 +383,14 @@ class ZVEC_AILEGO_API File {
   File &operator=(const File &) = delete;
 
  private:
+#if !defined(_WIN32)
+  static void UnlinkTemporary(TemporaryPath &scratch,
+                              bool final_attempt) noexcept;
+#endif
+  bool create_scratch_file(const std::filesystem::path &parent,
+                           const std::string &name, TemporaryPath &scratch,
+                           std::error_code &error);
+
   //! Members
   NativeHandle native_handle_;
   bool read_only_;

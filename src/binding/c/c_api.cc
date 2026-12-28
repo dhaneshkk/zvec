@@ -31,6 +31,7 @@
 #include <vector>
 #include <ailego/io/io_backend_def.h>
 #include <zvec/ailego/io/io_backend.h>
+#include <zvec/core/interface/constants.h>
 #include <zvec/db/collection.h>
 #include <zvec/db/config.h>
 #include <zvec/db/doc.h>
@@ -784,7 +785,7 @@ void zvec_clear_error(void) {
 // Helper functions: convert internal status to error code
 static zvec_error_code_t status_to_error_code(const zvec::Status &status) {
   if (status.code() < zvec::StatusCode::OK ||
-      status.code() > zvec::StatusCode::UNKNOWN) {
+      status.code() > zvec::StatusCode::CANCELLED) {
     set_last_error("Unexpected status code: " +
                    std::to_string(static_cast<int>(status.code())));
     return ZVEC_ERROR_UNKNOWN;
@@ -1213,6 +1214,27 @@ size_t zvec_collection_options_get_max_buffer_size(
   return ptr->max_buffer_size_;
 }
 
+zvec_error_code_t zvec_collection_options_set_wal_sync_interval_ms(
+    zvec_collection_options_t *options, uint32_t interval_ms) {
+  if (!options) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "Collection options pointer is null");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
+  }
+  auto *ptr = reinterpret_cast<zvec::CollectionOptions *>(options);
+  ptr->wal_sync_interval_ms_ = interval_ms;
+  return ZVEC_OK;
+}
+
+uint32_t zvec_collection_options_get_wal_sync_interval_ms(
+    const zvec_collection_options_t *options) {
+  if (!options) {
+    return zvec::DEFAULT_WAL_SYNC_INTERVAL_MS;
+  }
+  auto *ptr = reinterpret_cast<const zvec::CollectionOptions *>(options);
+  return ptr->wal_sync_interval_ms_;
+}
+
 zvec_error_code_t zvec_collection_options_set_read_only(
     zvec_collection_options_t *options, bool read_only) {
   if (!options) {
@@ -1334,52 +1356,23 @@ zvec_index_params_t *zvec_index_params_create(zvec_index_type_t index_type) {
           cpp_params = new zvec::FtsIndexParams();
           break;
         case ZVEC_INDEX_TYPE_HNSW:
-          cpp_params =
-              new zvec::HnswIndexParams(
-                  zvec::MetricType::L2,  // metric_type
-                  zvec::core_interface::kDefaultHnswNeighborCnt,  // m
-                  zvec::core_interface::kDefaultHnswEfConstruction,  // ef_construction
-                  zvec::QuantizeType::UNDEFINED);
+          cpp_params = new zvec::HnswIndexParams(zvec::MetricType::L2);
           break;
         case ZVEC_INDEX_TYPE_IVF:
-          cpp_params =
-              new zvec::IVFIndexParams(zvec::MetricType::L2,  // metric_type
-                                       1024,                   // n_list (default)
-                                       10,                    // n_iters (default)
-                                       false,                // use_soar (default)
-                                       zvec::QuantizeType::UNDEFINED);
+          cpp_params = new zvec::IVFIndexParams(zvec::MetricType::L2);
           break;
         case ZVEC_INDEX_TYPE_IVF_RABITQ:
-          cpp_params = new zvec::IvfRabitqIndexParams(
-              zvec::MetricType::L2, zvec::core_interface::kDefaultIvfRabitqNlist,
-              zvec::core_interface::kDefaultRabitqTotalBits, 0);
+          cpp_params = new zvec::IvfRabitqIndexParams(zvec::MetricType::L2);
           break;
         case ZVEC_INDEX_TYPE_VAMANA:
-          cpp_params =
-              new zvec::VamanaIndexParams(
-                  zvec::MetricType::L2,  // metric_type
-                  zvec::core_interface::kDefaultVamanaMaxDegree,
-                  zvec::core_interface::kDefaultVamanaSearchListSize,
-                  zvec::core_interface::kDefaultVamanaAlpha,
-                  zvec::core_interface::kDefaultVamanaSaturateGraph,
-                  false,  // use_contiguous_memory
-                  false,  // use_id_map
-                  zvec::QuantizeType::UNDEFINED);
+          cpp_params = new zvec::VamanaIndexParams(zvec::MetricType::L2);
           break;
         case ZVEC_INDEX_TYPE_FLAT:
         default:
-          cpp_params =
-              new zvec::FlatIndexParams(zvec::MetricType::L2,  // metric_type
-                                        zvec::QuantizeType::UNDEFINED);
+          cpp_params = new zvec::FlatIndexParams(zvec::MetricType::L2);
           break;
         case ZVEC_INDEX_TYPE_DISKANN:
-          cpp_params =
-              new zvec::DiskAnnIndexParams(
-                  zvec::MetricType::L2,   // metric_type
-                  100,                     // max_degree (default)
-                  50,                      // list_size (default)
-                  0,                       // pq_chunk_num (default)
-                  zvec::QuantizeType::UNDEFINED);
+          cpp_params = new zvec::DiskAnnIndexParams(zvec::MetricType::L2);
           break;
       }
 
@@ -1552,22 +1545,25 @@ bool zvec_index_params_get_quantizer_enable_rotate(
 
 zvec_error_code_t zvec_index_params_set_quantizer_pq(
     zvec_index_params_t *params, const zvec_pq_quantizer_params_t *pq) {
-  auto *ivf = params ? dynamic_cast<zvec::IVFIndexParams *>(
-                          reinterpret_cast<zvec::IndexParams *>(params)) : nullptr;
-  if (!ivf || !pq) {
-    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT, "IVF index params and PQ params are required");
-    return ZVEC_ERROR_INVALID_ARGUMENT;
-  }
-  if (pq->num_chunk <= 0 || (pq->num_bits != 4 && pq->num_bits != 8) ||
-      (pq->fast_scan && pq->num_bits != 4) ||
-      (pq->enable_rotate && (pq->opq_iter == 0 || pq->opq_pq_iter == 0))) {
-    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT, "Invalid PQ/OPQ/FastScan parameters");
-    return ZVEC_ERROR_INVALID_ARGUMENT;
-  }
-  ivf->set_quantizer_param(zvec::QuantizerParam(
-      pq->enable_rotate, pq->num_chunk, pq->num_bits, pq->fast_scan,
-      pq->opq_iter, pq->opq_pq_iter));
-  return ZVEC_OK;
+  ZVEC_TRY_RETURN_ERROR(
+      "Failed to set PQ quantizer parameters",
+      auto *ivf = params ? dynamic_cast<zvec::IVFIndexParams *>(
+                              reinterpret_cast<zvec::IndexParams *>(params))
+                        : nullptr;
+      if (!ivf || !pq) {
+        SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                       "IVF index params and PQ params are required");
+        return ZVEC_ERROR_INVALID_ARGUMENT;
+      }
+      zvec::QuantizerParam candidate(
+          pq->enable_rotate, pq->num_chunk, pq->num_bits, pq->fast_scan,
+          pq->opq_iter, pq->opq_pq_iter);
+      auto status = candidate.validate();
+      if (!status.ok()) {
+        return handle_status(status);
+      }
+      ivf->set_quantizer_param(candidate);
+      return ZVEC_OK;)
 }
 
 zvec_error_code_t zvec_index_params_get_quantizer_pq(
@@ -2850,6 +2846,8 @@ const char *zvec_error_code_to_string(zvec_error_code_t error_code) {
       return "NOT_SUPPORTED";
     case ZVEC_ERROR_UNKNOWN:
       return "UNKNOWN";
+    case ZVEC_ERROR_CANCELLED:
+      return "CANCELLED";
     default:
       return "UNKNOWN_ERROR_CODE";
   }
@@ -4800,6 +4798,13 @@ zvec_error_code_t zvec_doc_to_detail_string(const zvec_doc_t *doc, char **detail
 // Collection functions implementation
 // =============================================================================
 
+struct zvec_collection_t {
+  const zvec::Collection::Ptr owner;
+  // Cache the address at open so a signal handler can request cancellation
+  // without invoking a shared_ptr member function.
+  zvec::Collection *const instance{owner.get()};
+};
+
 zvec_error_code_t zvec_collection_create_and_open(
     const char *path, const zvec_collection_schema_t *schema,
     const zvec_collection_options_t *options, zvec_collection_t **collection) {
@@ -4824,9 +4829,7 @@ zvec_error_code_t zvec_collection_create_and_open(
       zvec::CollectionOptions collection_options;
       if (options) {
         auto *opts = reinterpret_cast<const zvec::CollectionOptions *>(options);
-        collection_options.enable_mmap_ = opts->enable_mmap_;
-        collection_options.max_buffer_size_ = opts->max_buffer_size_;
-        collection_options.read_only_ = opts->read_only_;
+        collection_options = *opts;
       }
 
       auto result = zvec::Collection::CreateAndOpen(path, *schema_ptr,
@@ -4834,8 +4837,7 @@ zvec_error_code_t zvec_collection_create_and_open(
       zvec_error_code_t error_code = handle_expected_result(result);
 
       if (error_code == ZVEC_OK) {
-        *collection = reinterpret_cast<zvec_collection_t *>(
-            new std::shared_ptr<zvec::Collection>(std::move(result.value())));
+        *collection = new zvec_collection_t{std::move(result.value())};
       }
 
       return error_code;)
@@ -4853,17 +4855,14 @@ zvec_error_code_t zvec_collection_open(const char *path,
       "Exception occurred", zvec::CollectionOptions collection_options;
       if (options) {
         auto *opts = reinterpret_cast<const zvec::CollectionOptions *>(options);
-        collection_options.enable_mmap_ = opts->enable_mmap_;
-        collection_options.max_buffer_size_ = opts->max_buffer_size_;
-        collection_options.read_only_ = opts->read_only_;
+        collection_options = *opts;
       }
 
       auto result = zvec::Collection::Open(path, collection_options);
       zvec_error_code_t error_code = handle_expected_result(result);
 
       if (error_code == ZVEC_OK) {
-        *collection = reinterpret_cast<zvec_collection_t *>(
-            new std::shared_ptr<zvec::Collection>(std::move(result.value())));
+        *collection = new zvec_collection_t{std::move(result.value())};
       }
 
       return error_code;)
@@ -4877,7 +4876,7 @@ zvec_error_code_t zvec_collection_close(zvec_collection_t *collection) {
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      delete reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
+      delete collection;
       return ZVEC_OK;)
 }
 
@@ -4889,9 +4888,7 @@ zvec_error_code_t zvec_collection_destroy(zvec_collection_t *collection) {
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      auto &coll =
-          *reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-      zvec::Status status = coll->destroy();
+      zvec::Status status = collection->instance->destroy();
       return handle_status(status);)
 }
 
@@ -4903,11 +4900,20 @@ zvec_error_code_t zvec_collection_flush(zvec_collection_t *collection) {
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      auto &coll =
-          *reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-      zvec::Status status = coll->flush();
+      zvec::Status status = collection->instance->flush();
 
       return handle_status(status);)
+}
+
+zvec_error_code_t zvec_collection_sync_wal(zvec_collection_t *collection) {
+  if (!collection) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "Invalid argument: collection cannot be null");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
+  }
+  ZVEC_TRY_RETURN_ERROR(
+      "Exception in zvec_collection_sync_wal",
+      return handle_status(collection->instance->sync_wal());)
 }
 
 zvec_error_code_t zvec_collection_get_schema(const zvec_collection_t *collection,
@@ -4919,9 +4925,7 @@ zvec_error_code_t zvec_collection_get_schema(const zvec_collection_t *collection
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      auto &coll = *reinterpret_cast<const std::shared_ptr<zvec::Collection> *>(
-          collection);
-      auto result = coll->schema();
+      auto result = collection->instance->schema();
 
       zvec_error_code_t error_code = handle_expected_result(result);
       if (error_code == ZVEC_OK) {
@@ -4944,10 +4948,7 @@ zvec_error_code_t zvec_collection_get_options(const zvec_collection_t *collectio
 
   ZVEC_TRY_RETURN_ERROR(
       "Failed to get collection options",
-      auto collection_ptr =
-          reinterpret_cast<const std::shared_ptr<zvec::Collection> *>(
-              collection);
-      auto result = (*collection_ptr)->options();
+      auto result = collection->instance->options();
 
       if (!result.has_value()) {
         set_last_error("Failed to get collection option: " +
@@ -4971,10 +4972,7 @@ zvec_error_code_t zvec_collection_get_stats(const zvec_collection_t *collection,
 
   ZVEC_TRY_RETURN_ERROR(
       "Failed to get detailed collection stats",
-      auto collection_ptr =
-          reinterpret_cast<const std::shared_ptr<zvec::Collection> *>(
-              collection);
-      auto result = (*collection_ptr)->stats();
+      auto result = collection->instance->stats();
 
       if (!result.has_value()) {
         set_last_error("Failed to get collection stats: " +
@@ -5059,7 +5057,7 @@ zvec_error_code_t zvec_query_params_hnsw_set_radius(zvec_hnsw_query_params_t *pa
 }
 
 float zvec_query_params_hnsw_get_radius(const zvec_hnsw_query_params_t *params) {
-  if (!params) return 0.0f;
+  if (!params) return zvec::core_interface::kDefaultQueryRadius;
   auto *ptr = reinterpret_cast<const zvec::HnswQueryParams *>(params);
   return ptr->radius();
 }
@@ -5077,7 +5075,7 @@ zvec_error_code_t zvec_query_params_hnsw_set_is_linear(zvec_hnsw_query_params_t 
 }
 
 bool zvec_query_params_hnsw_get_is_linear(const zvec_hnsw_query_params_t *params) {
-  if (!params) return false;
+  if (!params) return zvec::core_interface::kDefaultQueryIsLinear;
   auto *ptr = reinterpret_cast<const zvec::HnswQueryParams *>(params);
   return ptr->is_linear();
 }
@@ -5133,7 +5131,7 @@ zvec_error_code_t zvec_query_params_diskann_set_list_size(
 
 int zvec_query_params_diskann_get_list_size(
     const zvec_diskann_query_params_t *params) {
-  if (!params) return 300;  // DiskAnnQueryParams default
+  if (!params) return zvec::core_interface::kDefaultDiskAnnSearchListSize;
   auto *ptr = reinterpret_cast<const zvec::DiskAnnQueryParams *>(params);
   return ptr->list_size();
 }
@@ -5152,7 +5150,7 @@ zvec_error_code_t zvec_query_params_diskann_set_radius(
 
 float zvec_query_params_diskann_get_radius(
     const zvec_diskann_query_params_t *params) {
-  if (!params) return 0.0f;
+  if (!params) return zvec::core_interface::kDefaultQueryRadius;
   auto *ptr = reinterpret_cast<const zvec::DiskAnnQueryParams *>(params);
   return ptr->radius();
 }
@@ -5171,7 +5169,7 @@ zvec_error_code_t zvec_query_params_diskann_set_is_linear(
 
 bool zvec_query_params_diskann_get_is_linear(
     const zvec_diskann_query_params_t *params) {
-  if (!params) return false;
+  if (!params) return zvec::core_interface::kDefaultQueryIsLinear;
   auto *ptr = reinterpret_cast<const zvec::DiskAnnQueryParams *>(params);
   return ptr->is_linear();
 }
@@ -5228,7 +5226,7 @@ zvec_error_code_t zvec_query_params_ivf_set_nprobe(zvec_ivf_query_params_t *para
 }
 
 int zvec_query_params_ivf_get_nprobe(const zvec_ivf_query_params_t *params) {
-  if (!params) return 10;
+  if (!params) return zvec::core_interface::kDefaultIvfNumProbes;
   auto *ptr = reinterpret_cast<const zvec::IVFQueryParams *>(params);
   return ptr->nprobe();
 }
@@ -5246,7 +5244,7 @@ zvec_error_code_t zvec_query_params_ivf_set_scale_factor(zvec_ivf_query_params_t
 }
 
 float zvec_query_params_ivf_get_scale_factor(const zvec_ivf_query_params_t *params) {
-  if (!params) return 10.0f;
+  if (!params) return zvec::core_interface::kDefaultIvfRefineScaleFactor;
   auto *ptr = reinterpret_cast<const zvec::IVFQueryParams *>(params);
   return ptr->scale_factor();
 }
@@ -5264,7 +5262,7 @@ zvec_error_code_t zvec_query_params_ivf_set_radius(zvec_ivf_query_params_t *para
 }
 
 float zvec_query_params_ivf_get_radius(const zvec_ivf_query_params_t *params) {
-  if (!params) return 0.0f;
+  if (!params) return zvec::core_interface::kDefaultQueryRadius;
   auto *ptr = reinterpret_cast<const zvec::IVFQueryParams *>(params);
   return ptr->radius();
 }
@@ -5282,7 +5280,7 @@ zvec_error_code_t zvec_query_params_ivf_set_is_linear(zvec_ivf_query_params_t *p
 }
 
 bool zvec_query_params_ivf_get_is_linear(const zvec_ivf_query_params_t *params) {
-  if (!params) return false;
+  if (!params) return zvec::core_interface::kDefaultQueryIsLinear;
   auto *ptr = reinterpret_cast<const zvec::IVFQueryParams *>(params);
   return ptr->is_linear();
 }
@@ -5342,7 +5340,7 @@ zvec_error_code_t zvec_query_params_ivf_rabitq_set_nprobe(
 int zvec_query_params_ivf_rabitq_get_nprobe(
     const zvec_ivf_rabitq_query_params_t *params) {
   if (!params) {
-    return zvec::core_interface::kDefaultIvfRabitqNprobe;
+    return zvec::core_interface::kDefaultIvfRabitqNumProbes;
   }
   auto *ptr = reinterpret_cast<const zvec::IvfRabitqQueryParams *>(params);
   return ptr->nprobe();
@@ -5363,7 +5361,7 @@ zvec_error_code_t zvec_query_params_ivf_rabitq_set_scale_factor(
 float zvec_query_params_ivf_rabitq_get_scale_factor(
     const zvec_ivf_rabitq_query_params_t *params) {
   if (!params) {
-    return 10.0f;
+    return zvec::core_interface::kDefaultIvfRabitqRefineScaleFactor;
   }
   auto *ptr = reinterpret_cast<const zvec::IvfRabitqQueryParams *>(params);
   return ptr->scale_factor();
@@ -5384,7 +5382,7 @@ zvec_error_code_t zvec_query_params_ivf_rabitq_set_radius(
 float zvec_query_params_ivf_rabitq_get_radius(
     const zvec_ivf_rabitq_query_params_t *params) {
   if (!params) {
-    return 0.0f;
+    return zvec::core_interface::kDefaultQueryRadius;
   }
   auto *ptr = reinterpret_cast<const zvec::IvfRabitqQueryParams *>(params);
   return ptr->radius();
@@ -5405,7 +5403,7 @@ zvec_error_code_t zvec_query_params_ivf_rabitq_set_is_linear(
 bool zvec_query_params_ivf_rabitq_get_is_linear(
     const zvec_ivf_rabitq_query_params_t *params) {
   if (!params) {
-    return false;
+    return zvec::core_interface::kDefaultQueryIsLinear;
   }
   auto *ptr = reinterpret_cast<const zvec::IvfRabitqQueryParams *>(params);
   return ptr->is_linear();
@@ -5465,7 +5463,7 @@ zvec_error_code_t zvec_query_params_flat_set_scale_factor(
 
 float zvec_query_params_flat_get_scale_factor(
     const zvec_flat_query_params_t *params) {
-  if (!params) return 10.0f;
+  if (!params) return zvec::core_interface::kDefaultFlatRefineScaleFactor;
   auto *ptr = reinterpret_cast<const zvec::FlatQueryParams *>(params);
   return ptr->scale_factor();
 }
@@ -5483,7 +5481,7 @@ zvec_error_code_t zvec_query_params_flat_set_radius(zvec_flat_query_params_t *pa
 }
 
 float zvec_query_params_flat_get_radius(const zvec_flat_query_params_t *params) {
-  if (!params) return 0.0f;
+  if (!params) return zvec::core_interface::kDefaultQueryRadius;
   auto *ptr = reinterpret_cast<const zvec::FlatQueryParams *>(params);
   return ptr->radius();
 }
@@ -5501,7 +5499,7 @@ zvec_error_code_t zvec_query_params_flat_set_is_linear(zvec_flat_query_params_t 
 }
 
 bool zvec_query_params_flat_get_is_linear(const zvec_flat_query_params_t *params) {
-  if (!params) return false;
+  if (!params) return zvec::core_interface::kDefaultQueryIsLinear;
   auto *ptr = reinterpret_cast<const zvec::FlatQueryParams *>(params);
   return ptr->is_linear();
 }
@@ -5632,6 +5630,29 @@ zvec_error_code_t zvec_vector_query_set_query_vector(zvec_vector_query_t *query,
   // Copies into VectorClause (not VectorViewClause) because the C API does
   // not require `data` to stay alive after this call returns.
   ptr->target_.set_vector(std::string(static_cast<const char *>(data), size));
+  return ZVEC_OK;
+}
+
+zvec_error_code_t zvec_vector_query_set_sparse_vector(
+    zvec_vector_query_t *query, const uint32_t *indices, const float *values,
+    size_t count) {
+  if (!query || (!indices && count > 0) || (!values && count > 0)) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "Vector query, indices or values pointer is null");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
+  }
+  auto *ptr = reinterpret_cast<zvec::SearchQuery *>(query);
+  // Copies into VectorClause (see zvec_vector_query_set_query_vector); an
+  // empty sparse vector (count == 0) clears whatever was set before.
+  if (count == 0) {
+    ptr->target_.set_sparse_vector(std::string(), std::string());
+    return ZVEC_OK;
+  }
+  ptr->target_.set_sparse_vector(
+      std::string(reinterpret_cast<const char *>(indices),
+                  count * sizeof(uint32_t)),
+      std::string(reinterpret_cast<const char *>(values),
+                  count * sizeof(float)));
   return ZVEC_OK;
 }
 
@@ -5789,7 +5810,7 @@ zvec_error_code_t zvec_query_params_vamana_set_radius(
 
 float zvec_query_params_vamana_get_radius(
     const zvec_vamana_query_params_t *params) {
-  if (!params) return 0.0f;
+  if (!params) return zvec::core_interface::kDefaultQueryRadius;
   auto *ptr = reinterpret_cast<const zvec::VamanaQueryParams *>(params);
   return ptr->radius();
 }
@@ -5808,7 +5829,7 @@ zvec_error_code_t zvec_query_params_vamana_set_is_linear(
 
 bool zvec_query_params_vamana_get_is_linear(
     const zvec_vamana_query_params_t *params) {
-  if (!params) return false;
+  if (!params) return zvec::core_interface::kDefaultQueryIsLinear;
   auto *ptr = reinterpret_cast<const zvec::VamanaQueryParams *>(params);
   return ptr->is_linear();
 }
@@ -6158,6 +6179,29 @@ zvec_error_code_t zvec_group_by_vector_query_set_query_vector(
   auto *ptr = reinterpret_cast<zvec::GroupByVectorQuery *>(query);
   // Copies into VectorClause — see comment on zvec_vector_query_set_query_vector.
   ptr->target_.set_vector(std::string(static_cast<const char *>(data), size));
+  return ZVEC_OK;
+}
+
+zvec_error_code_t zvec_group_by_vector_query_set_sparse_vector(
+    zvec_group_by_vector_query_t *query, const uint32_t *indices,
+    const float *values, size_t count) {
+  if (!query || (!indices && count > 0) || (!values && count > 0)) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "GroupByVectorQuery, indices or values pointer is null");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
+  }
+  auto *ptr = reinterpret_cast<zvec::GroupByVectorQuery *>(query);
+  // Copies into VectorClause (see zvec_vector_query_set_sparse_vector); an
+  // empty sparse vector (count == 0) clears whatever was set before.
+  if (count == 0) {
+    ptr->target_.set_sparse_vector(std::string(), std::string());
+    return ZVEC_OK;
+  }
+  ptr->target_.set_sparse_vector(
+      std::string(reinterpret_cast<const char *>(indices),
+                  count * sizeof(uint32_t)),
+      std::string(reinterpret_cast<const char *>(values),
+                  count * sizeof(float)));
   return ZVEC_OK;
 }
 
@@ -6806,14 +6850,13 @@ zvec_error_code_t zvec_collection_create_index(
 
   ZVEC_TRY_RETURN_ERROR(
     "Exception in zvec_collection_create_index",
-    auto coll_ptr =
-        reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
     std::string field_name_str(column_name);
 
     auto *cpp_params =
         reinterpret_cast<const zvec::IndexParams *>(index_params);
     auto index_params_ptr = cpp_params->clone();
-    auto status = (*coll_ptr)->create_index(field_name_str, index_params_ptr);
+    auto status =
+        collection->instance->create_index(field_name_str, index_params_ptr);
     return handle_status(status);)
 }
 
@@ -6833,9 +6876,7 @@ zvec_error_code_t zvec_collection_drop_index(zvec_collection_t *collection,
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-      zvec::Status status = (*coll_ptr)->drop_index(column_name);
+      zvec::Status status = collection->instance->drop_index(column_name);
       return handle_status(status);)
 }
 
@@ -6852,10 +6893,13 @@ zvec_error_code_t zvec_collection_optimize(zvec_collection_t *collection) {
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-      zvec::Status status = (*coll_ptr)->optimize();
+      zvec::Status status = collection->instance->optimize();
       return handle_status(status);)
+}
+
+bool zvec_collection_cancel_optimize(zvec_collection_t *collection) {
+  if (!collection) return false;
+  return collection->instance->cancel_optimize();
 }
 
 // =============================================================================
@@ -6880,9 +6924,6 @@ zvec_error_code_t zvec_collection_add_column(zvec_collection_t *collection,
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-
       // Deep copy the schema - caller retains ownership
       auto *cpp_schema =
           reinterpret_cast<const zvec::FieldSchema *>(field_schema);
@@ -6890,7 +6931,7 @@ zvec_error_code_t zvec_collection_add_column(zvec_collection_t *collection,
           std::make_shared<zvec::FieldSchema>(*cpp_schema);
 
       std::string expr = expression ? expression : "";
-      zvec::Status status = (*coll_ptr)->add_column(schema, expr);
+      zvec::Status status = collection->instance->add_column(schema, expr);
 
       return handle_status(status);)
 }
@@ -6911,9 +6952,7 @@ zvec_error_code_t zvec_collection_drop_column(zvec_collection_t *collection,
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-      zvec::Status status = (*coll_ptr)->drop_column(column_name);
+      zvec::Status status = collection->instance->drop_column(column_name);
 
       return handle_status(status);)
 }
@@ -6929,8 +6968,6 @@ zvec_error_code_t zvec_collection_alter_column(
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
       std::string rename = new_name ? new_name : "";
 
       // Deep copy the schema - caller retains ownership and must call
@@ -6944,7 +6981,7 @@ zvec_error_code_t zvec_collection_alter_column(
       }
 
       zvec::Status status =
-          (*coll_ptr)->alter_column(column_name, rename, schema);
+          collection->instance->alter_column(column_name, rename, schema);
       return handle_status(status);)
 }
 
@@ -6968,16 +7005,13 @@ zvec_error_code_t zvec_collection_insert(zvec_collection_t *collection,
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception in zvec_collection_insert_docs",
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-
       auto converted_docs = convert_zvec_docs_to_internal(docs, doc_count);
       if (!converted_docs.has_value()) {
         return handle_status(converted_docs.error());
       }
       auto &internal_docs = converted_docs.value();
 
-      auto result = (*coll_ptr)->insert(internal_docs);
+      auto result = collection->instance->insert(internal_docs);
       zvec_error_code_t error_code = handle_expected_result(result);
 
       if (error_code == ZVEC_OK) {
@@ -7014,16 +7048,13 @@ zvec_error_code_t zvec_collection_insert_with_results(zvec_collection_t *collect
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception in zvec_collection_insert_with_results",
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-
       auto converted_docs = convert_zvec_docs_to_internal(docs, doc_count);
       if (!converted_docs.has_value()) {
         return handle_status(converted_docs.error());
       }
       auto &internal_docs = converted_docs.value();
 
-      auto result = (*coll_ptr)->insert(internal_docs);
+      auto result = collection->instance->insert(internal_docs);
       zvec_error_code_t error_code = handle_expected_result(result);
 
       if (error_code != ZVEC_OK) { return error_code; }
@@ -7047,16 +7078,13 @@ zvec_error_code_t zvec_collection_update(zvec_collection_t *collection,
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-
       auto converted_docs = convert_zvec_docs_to_internal(docs, doc_count);
       if (!converted_docs.has_value()) {
         return handle_status(converted_docs.error());
       }
       auto &internal_docs = converted_docs.value();
 
-      auto result = (*coll_ptr)->update(internal_docs);
+      auto result = collection->instance->update(internal_docs);
       zvec_error_code_t error_code = handle_expected_result(result);
 
       if (error_code == ZVEC_OK) {
@@ -7090,16 +7118,13 @@ zvec_error_code_t zvec_collection_update_with_results(zvec_collection_t *collect
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception in zvec_collection_update_with_results",
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-
       auto converted_docs = convert_zvec_docs_to_internal(docs, doc_count);
       if (!converted_docs.has_value()) {
         return handle_status(converted_docs.error());
       }
       auto &internal_docs = converted_docs.value();
 
-      auto result = (*coll_ptr)->update(internal_docs);
+      auto result = collection->instance->update(internal_docs);
       zvec_error_code_t error_code = handle_expected_result(result);
 
       if (error_code != ZVEC_OK) { return error_code; }
@@ -7123,16 +7148,13 @@ zvec_error_code_t zvec_collection_upsert(zvec_collection_t *collection,
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-
       auto converted_docs = convert_zvec_docs_to_internal(docs, doc_count);
       if (!converted_docs.has_value()) {
         return handle_status(converted_docs.error());
       }
       auto &internal_docs = converted_docs.value();
 
-      auto result = (*coll_ptr)->upsert(internal_docs);
+      auto result = collection->instance->upsert(internal_docs);
       zvec_error_code_t error_code = handle_expected_result(result);
 
       if (error_code == ZVEC_OK) {
@@ -7166,16 +7188,13 @@ zvec_error_code_t zvec_collection_upsert_with_results(zvec_collection_t *collect
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception in zvec_collection_upsert_with_results",
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-
       auto converted_docs = convert_zvec_docs_to_internal(docs, doc_count);
       if (!converted_docs.has_value()) {
         return handle_status(converted_docs.error());
       }
       auto &internal_docs = converted_docs.value();
 
-      auto result = (*coll_ptr)->upsert(internal_docs);
+      auto result = collection->instance->upsert(internal_docs);
       zvec_error_code_t error_code = handle_expected_result(result);
 
       if (error_code != ZVEC_OK) { return error_code; }
@@ -7197,9 +7216,6 @@ zvec_error_code_t zvec_collection_delete(zvec_collection_t *collection,
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-
       std::vector<std::string> primary_keys; primary_keys.reserve(pk_count);
       for (size_t i = 0; i < pk_count; ++i) {
         if (pks[i]) {
@@ -7207,7 +7223,7 @@ zvec_error_code_t zvec_collection_delete(zvec_collection_t *collection,
         }
       }
 
-      auto result = (*coll_ptr)->delete_(primary_keys);
+      auto result = collection->instance->delete_(primary_keys);
       zvec_error_code_t error_code = handle_expected_result(result);
 
       if (error_code == ZVEC_OK) {
@@ -7242,9 +7258,6 @@ zvec_error_code_t zvec_collection_delete_with_results(zvec_collection_t *collect
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception in zvec_collection_delete_with_results",
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-
       std::vector<std::string> primary_keys; primary_keys.reserve(pk_count);
       for (size_t i = 0; i < pk_count; ++i) {
         if (pks[i]) {
@@ -7254,7 +7267,7 @@ zvec_error_code_t zvec_collection_delete_with_results(zvec_collection_t *collect
         }
       }
 
-      auto result = (*coll_ptr)->delete_(primary_keys);
+      auto result = collection->instance->delete_(primary_keys);
       zvec_error_code_t error_code = handle_expected_result(result);
 
       if (error_code != ZVEC_OK) { return error_code; }
@@ -7272,10 +7285,8 @@ zvec_error_code_t zvec_collection_delete_by_filter(zvec_collection_t *collection
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-
-      auto status = (*coll_ptr)->delete_by_filter(filter); if (!status.ok()) {
+      auto status = collection->instance->delete_by_filter(filter);
+      if (!status.ok()) {
         return handle_status(status);
       } 
       return ZVEC_OK;)
@@ -7427,15 +7438,11 @@ zvec_error_code_t zvec_collection_query(const zvec_collection_t *collection,
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      auto coll_ptr =
-          reinterpret_cast<const std::shared_ptr<zvec::Collection> *>(
-              collection);
-
       // zvec_vector_query_t wraps zvec::SearchQuery internally.
       auto *internal_query =
           reinterpret_cast<const zvec::SearchQuery *>(query);
 
-      auto result = (*coll_ptr)->query(*internal_query);
+      auto result = collection->instance->query(*internal_query);
       zvec_error_code_t error_code = handle_expected_result(result);
 
       if (error_code == ZVEC_OK) {
@@ -7473,12 +7480,10 @@ zvec_error_code_t zvec_collection_group_by_query(
 
   ZVEC_TRY_RETURN_ERROR(
       "Failed to execute grouped vector query",
-      auto *coll_ptr =
-          reinterpret_cast<const std::shared_ptr<zvec::Collection> *>(collection);
       auto *internal_query =
           reinterpret_cast<const zvec::GroupByVectorQuery *>(query);
 
-      auto result = (*coll_ptr)->group_by_query(*internal_query);
+      auto result = collection->instance->group_by_query(*internal_query);
       auto error_code = handle_expected_result(result);
       if (error_code != ZVEC_OK) return error_code;
       auto &groups = result.value();
@@ -7526,14 +7531,10 @@ zvec_error_code_t zvec_collection_multi_query(
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception occurred",
-      auto coll_ptr =
-          reinterpret_cast<const std::shared_ptr<zvec::Collection> *>(
-              collection);
-
       auto *internal_query =
           reinterpret_cast<const zvec::MultiQuery *>(query);
 
-      auto result = (*coll_ptr)->query(*internal_query);
+      auto result = collection->instance->query(*internal_query);
       zvec_error_code_t error_code = handle_expected_result(result);
 
       if (error_code == ZVEC_OK) {
@@ -7570,10 +7571,6 @@ zvec_error_code_t zvec_collection_fetch(zvec_collection_t *collection,
 
   ZVEC_TRY_RETURN_ERROR(
       "Exception in zvec_collection_fetch",
-      auto coll_ptr =
-          reinterpret_cast<const std::shared_ptr<zvec::Collection> *>(
-              collection);
-
       // Convert C array to C++ vector
       std::vector<std::string> pk_vector; pk_vector.reserve(pk_count);
       for (size_t i = 0; i < pk_count; ++i) {
@@ -7602,7 +7599,8 @@ zvec_error_code_t zvec_collection_fetch(zvec_collection_t *collection,
       }
 
       // Call C++ fetch method
-      auto result = (*coll_ptr)->fetch(pk_vector, cpp_output_fields, include_vector);
+      auto result = collection->instance->fetch(pk_vector, cpp_output_fields,
+                                                include_vector);
       if (!result.has_value()) {
         set_last_error("Failed to fetch documents: " +
                         result.error().message());
@@ -7610,7 +7608,7 @@ zvec_error_code_t zvec_collection_fetch(zvec_collection_t *collection,
       }
 
       auto doc_map = result.value();
-      auto schema_result = (*coll_ptr)->schema();
+      auto schema_result = collection->instance->schema();
       if (schema_result.has_value()) {
         normalize_nullable_fields_for_fetch(schema_result.value(), doc_map);
       } 
@@ -7686,16 +7684,13 @@ zvec_error_code_t zvec_collection_create_iterator(
       "Exception in zvec_collection_create_iterator",
       // CreateIterator is non-const: on writable collections it seals the
       // writing segment into the snapshot.
-      auto coll_ptr =
-          reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
-
       zvec::IteratorOptions iter_options;
       if (options) {
         iter_options =
             *reinterpret_cast<const zvec::IteratorOptions *>(options);
       }
 
-      auto result = (*coll_ptr)->create_iterator(iter_options);
+      auto result = collection->instance->create_iterator(iter_options);
       if (!result.has_value()) {
         zvec_error_code_t code = status_to_error_code(result.error());
         SET_LAST_ERROR(code, "Failed to create iterator: " +

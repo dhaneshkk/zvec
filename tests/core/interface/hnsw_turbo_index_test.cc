@@ -44,6 +44,7 @@
 #include "algorithm/hnsw/hnsw_streamer.h"
 #include "tests/test_util.h"
 #include "utility/stable_vector_holder.h"
+#include "../../ailego/buffer/pool_payload_budget.h"
 
 // Fault injection is opt-in and thread-local. All other allocations use the
 // normal malloc/free path.
@@ -1780,8 +1781,8 @@ INSTANTIATE_TEST_SUITE_P(
 class HnswLegacyReopenTest : public testing::TestWithParam<StorageOptions> {
  protected:
   static void SetUpTestSuite() {
-    ASSERT_EQ(0, zvec::ailego::MemoryLimitPool::get_instance().init(100 * 1024 *
-                                                                    1024));
+    ASSERT_EQ(0, ::zvec::ailego::PoolPayloadBudget::get_instance().init(
+                     100 * 1024 * 1024));
   }
 };
 
@@ -2127,7 +2128,7 @@ TEST_P(HnswPqLifecycleTest, TrainMergeReopenAndAppend) {
   const std::string merge_path = "hnsw_pq_merge.index";
   for (auto &path : {raw_path, pq_path, merge_path})
     test_util::RemoveTestFiles(path);
-  ailego::MemoryLimitPool::get_instance().init(256 * 1024 * 1024);
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(256 * 1024 * 1024);
   auto vectors = RandomVectors(300);
   auto raw_param = FlatIndexParamBuilder()
                        .with_dimension(kDimension)
@@ -2182,6 +2183,31 @@ TEST_P(HnswPqLifecycleTest, TrainMergeReopenAndAppend) {
   for (size_t i = 0; i < kTopK; ++i) {
     EXPECT_EQ(expected_rows.doc_list_[i].key(), static_cast<uint64_t>(ids[i]));
     EXPECT_FLOAT_EQ(expected_rows.doc_list_[i].score(), scores[i]);
+  }
+
+  if (metric == MetricType::kInnerProduct) {
+    // Compare against reconstructed PQ vectors, not another search route that
+    // could share the same missing score conversion.
+    for (const auto &doc : expected_rows.doc_list_) {
+      VectorDataBuffer decoded;
+      ASSERT_EQ(0, index->fetch(doc.key(), &decoded));
+      const auto &data =
+          std::get<DenseVectorBuffer>(decoded.vector_buffer).data;
+      const auto *reconstructed = reinterpret_cast<const float *>(data.data());
+      float dot = 0.0f;
+      for (size_t d = 0; d < kDimension; ++d) {
+        dot += vectors[11][d] * reconstructed[d];
+      }
+      EXPECT_NEAR(dot, doc.score(), 1e-4f * std::max(1.0f, std::abs(dot)));
+    }
+    ASSERT_GT(scores.front(), 0.0f);
+    query_param->radius = scores.front() + 1.0f;
+    ASSERT_EQ(0, index->search(query, query_param, &expected_rows));
+    EXPECT_TRUE(expected_rows.doc_list_.empty());
+    ASSERT_EQ(0, index->search_internal_ids(query, query_param, ids.data(),
+                                            scores.data()));
+    EXPECT_TRUE(std::all_of(ids.begin(), ids.end(),
+                            [](int64_t id) { return id == -1; }));
   }
 
   // Train a separate codebook from reconstructed source vectors. Codes from

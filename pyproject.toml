@@ -224,6 +224,7 @@ exclude = [
     ".venv/",
     "venv/",
     "thirdparty",
+    "examples/visionguard360",  # single-cell Colab notebook
 ]
 
 [tool.ruff.lint]

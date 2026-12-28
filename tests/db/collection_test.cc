@@ -3907,9 +3907,36 @@ TEST_F(CollectionTest, WalSyncDefaultAndCustomOption) {
   EXPECT_EQ(opts.value().wal_sync_interval_ms_, 0u);
 }
 
+TEST_F(CollectionTest, WalSyncBeforeWriteReturns) {
+  auto schema = make_schema("wal_sync_every_write");
+  // Periodic sync is off, so every sync counted here comes from a write call.
+  options_ = CollectionOptions{false, true, DEFAULT_MAX_BUFFER_SIZE, 0};
+  ASSERT_TRUE(options_.sync_wal_);  // the default
+  create(schema);
+
+  uint64_t count = LocalWalFile::TotalSyncCount();
+  auto expect_one_sync = [&count]() {
+    EXPECT_EQ(LocalWalFile::TotalSyncCount(), ++count);
+  };
+
+  // One sync per call, not per document.
+  std::vector<Doc> docs{make_doc("k1", 10), make_doc("k2", 20)};
+  expect_write(collection_->insert(docs), 2);
+  expect_one_sync();
+  std::vector<Doc> again{make_doc("k1", 11)};
+  expect_write(collection_->upsert(again), 1);
+  expect_one_sync();
+  ASSERT_TRUE(collection_->delete_({"k2"}).has_value());
+  expect_one_sync();
+
+  // Nothing is left for an explicit sync to do.
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  EXPECT_EQ(LocalWalFile::TotalSyncCount(), count);
+}
+
 TEST_F(CollectionTest, WalSyncManualAndPeriodicDisabled) {
   auto schema = make_schema("wal_sync_manual");
-  options_ = CollectionOptions{false, true, DEFAULT_MAX_BUFFER_SIZE, 0};
+  options_ = CollectionOptions{false, true, DEFAULT_MAX_BUFFER_SIZE, 0, false};
   create(schema);
 
   const uint64_t sync_before_write = LocalWalFile::TotalSyncCount();
@@ -3947,7 +3974,7 @@ TEST_F(CollectionTest, WalSyncManualAndPeriodicDisabled) {
 
 TEST_F(CollectionTest, WalSyncPeriodicEnabled) {
   auto schema = make_schema("wal_sync_periodic");
-  options_ = CollectionOptions{false, true, DEFAULT_MAX_BUFFER_SIZE, 50};
+  options_ = CollectionOptions{false, true, DEFAULT_MAX_BUFFER_SIZE, 50, false};
   create(schema);
 
   auto wait_for_sync_gt = [](uint64_t baseline) -> bool {

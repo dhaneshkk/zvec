@@ -195,6 +195,9 @@ class CollectionImpl : public Collection {
 
   Status flush_unsafe();
 
+  // Sync the writing segment's WAL if options_.sync_wal_. Requires write_mtx_.
+  Status sync_acknowledged_writes_unsafe();
+
   Status optimize_locked(const OptimizeOptions &options, bool &publishing);
 
   Status create();
@@ -333,7 +336,8 @@ class CollectionImpl : public Collection {
  private:
   std::string path_;
 
-  bool destroyed_{false};
+  // Atomic for the same reason as closed_: path() reads it without a lock.
+  std::atomic<bool> destroyed_{false};
 
   // Atomic because path() is the one accessor that reads it without holding
   // schema_handle_mtx_, while close() writes it under the exclusive lock.
@@ -564,7 +568,11 @@ Status CollectionImpl::destroy() {
   auto s = close_unsafe();
   CHECK_RETURN_STATUS(s);
 
-  ailego::FileHelper::RemoveDirectory(path_.c_str());
+  if (!ailego::FileHelper::RemoveDirectory(path_.c_str())) {
+    return Status::InternalError(
+        "destroy: failed to remove collection path[", path_,
+        "]: ", ailego::FileHelper::GetLastErrorString());
+  }
 
   destroyed_ = true;
 
@@ -1207,7 +1215,18 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     }
 
     // publish new segments, retire compacted inputs and reload rebuilt
-    // vector indexes
+    // vector indexes. The manifest is already durable, so bring memory in line
+    // with it as completely as possible: stopping at the first error would
+    // leave e.g. both the merged segment and its inputs visible. Report the
+    // first failure afterwards.
+    Status first_error;
+    auto note = [&](const Status &st) {
+      if (!st.ok()) {
+        LOG_ERROR("optimize: publishing committed version failed: %s",
+                  st.message().c_str());
+        if (first_error.ok()) first_error = st;
+      }
+    };
     size_t opened_index = 0;
     for (auto &task : tasks) {
       auto task_info = task->task_info();
@@ -1216,27 +1235,27 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
         auto compact_task = std::get<CompactTask>(task_info);
 
         if (compact_task.output_segment_meta_) {
-          if (opened_index >= opened_segments.size()) {
-            return Status::InternalError("opened_segments index out of bounds");
+          if (opened_index < opened_segments.size()) {
+            note(
+                segment_manager_->add_segment(opened_segments[opened_index++]));
+          } else {
+            note(Status::InternalError("opened_segments index out of bounds"));
           }
-          s = segment_manager_->add_segment(opened_segments[opened_index++]);
-          CHECK_RETURN_STATUS(s);
         }
 
         for (auto input_segment : compact_task.input_segments_) {
-          s = segment_manager_->destroy_segment(input_segment->id());
-          CHECK_RETURN_STATUS(s);
+          note(segment_manager_->destroy_segment(input_segment->id()));
         }
       } else if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
         auto create_index_task = std::get<CreateVectorIndexTask>(task_info);
 
-        s = create_index_task.input_segment_->reload_vector_index(
+        note(create_index_task.input_segment_->reload_vector_index(
             *schema_, create_index_task.output_segment_meta_,
             create_index_task.output_vector_indexers_,
-            create_index_task.output_quant_vector_indexers_);
-        CHECK_RETURN_STATUS(s);
+            create_index_task.output_quant_vector_indexers_));
       }
     }
+    CHECK_RETURN_STATUS(first_error);
   }
 
   // segment_manager_->destroy_segment() / Segment::destroy() closes the retired
@@ -1766,7 +1785,19 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
     results.push_back(s);
   }
 
+  auto sync_status = sync_acknowledged_writes_unsafe();
+  CHECK_RETURN_STATUS_EXPECTED(sync_status);
+
   return results;
+}
+
+Status CollectionImpl::sync_acknowledged_writes_unsafe() {
+  // One sync per call keeps the cost per batch, not per document, while making
+  // every acknowledged write durable.
+  if (!options_.sync_wal_) {
+    return Status::OK();
+  }
+  return writing_segment_->sync_wal();
 }
 
 bool CollectionImpl::need_switch_to_new_segment() const {
@@ -1935,6 +1966,9 @@ Result<WriteResults> CollectionImpl::delete_(
     results.push_back(s);
   }
 
+  auto sync_status = sync_acknowledged_writes_unsafe();
+  CHECK_RETURN_STATUS_EXPECTED(sync_status);
+
   return results;
 }
 
@@ -1952,25 +1986,22 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
   query.output_fields_ = std::vector<std::string>{};
   query.include_doc_id_ = true;
 
-  // The matched set decides what gets deleted, so it must reflect one
-  // collection state: hold write_mtx_ shared across the scan to exclude
-  // concurrent write batches. Plain queries tolerate a mid-write view and skip
-  // this; delete needs the stronger guarantee.
-  auto ret = [&]() {
-    std::shared_lock<std::shared_mutex> write_lock(write_mtx_);
-    return sql_engine_->execute(schema_, std::move(query),
-                                get_all_segments_unsafe());
-  }();
-  if (!ret.has_value()) {
-    return ret.error();
-  }
-
+  // The matched set decides what gets deleted, so scan and delete under one
+  // exclusive write lock. Releasing it in between would let a concurrent write
+  // replace or delete a matched row, and the delete would then stop part-way
+  // with NOT_FOUND. Plain queries tolerate a mid-write view and skip this.
   // TODO: The granularity of the write_lock is too coarse.
   std::lock_guard write_lock(write_mtx_);
   {
     auto s = publish_pending_segment_switch();
     CHECK_RETURN_STATUS(s);
   }
+  auto ret = sql_engine_->execute(schema_, std::move(query),
+                                  get_all_segments_unsafe());
+  if (!ret.has_value()) {
+    return ret.error();
+  }
+
   for (auto &doc : ret.value()) {
     Status s = writing_segment_->Delete(doc->doc_id());
     if (!s.ok()) {
@@ -1979,7 +2010,7 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
     }
   }
 
-  return Status::OK();
+  return sync_acknowledged_writes_unsafe();
 }
 
 Result<DocPtrList> CollectionImpl::query(const SearchQuery &query) const {
@@ -2718,7 +2749,8 @@ Status CollectionImpl::recovery() {
       return segment.error();
     }
 
-    segment_manager_->add_segment(segment.value());
+    s = segment_manager_->add_segment(segment.value());
+    CHECK_RETURN_STATUS(s);
   }
 
   seg_options.read_only_ = options_.read_only_;
@@ -2953,7 +2985,8 @@ Status CollectionImpl::create() {
   version.set_delete_snapshot_path_suffix(0);
   version.set_next_segment_id(1);
 
-  version_manager_->apply(version);
+  s = version_manager_->apply(version);
+  CHECK_RETURN_STATUS(s);
   s = version_manager_->flush();
   CHECK_RETURN_STATUS(s);
 

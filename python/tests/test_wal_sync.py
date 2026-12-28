@@ -91,7 +91,9 @@ class TestWalSync:
     def test_destroy_after_background_sync_failure(self, tmp_path):
         path = tmp_path / "failed_sync"
         coll = zvec.create_and_open(
-            str(path), _make_schema(), CollectionOption(wal_sync_interval_ms=10)
+            str(path),
+            _make_schema(),
+            CollectionOption(wal_sync_interval_ms=10, sync_wal=False),
         )
         assert coll.insert(_make_doc("first", 1)).ok()
         coll.sync_wal()

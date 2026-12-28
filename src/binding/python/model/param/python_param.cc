@@ -2193,6 +2193,8 @@ Attributes:
     wal_sync_interval_ms (int): Periodic WAL fsync interval in milliseconds.
         Zero disables periodic fsync. Positive values enable it. Ignored when
         read_only=True. Default is 1000 (1 second).
+    sync_wal (bool): Fsync the WAL before each write call returns, so
+        acknowledged writes survive power loss. Default is True.
 
 Examples:
     >>> opt = CollectionOption(read_only=True, enable_mmap=False)
@@ -2200,13 +2202,14 @@ Examples:
     True
 )pbdoc")
       .def(py::init([](bool read_only, bool enable_mmap,
-                       py::object wal_sync_interval_ms) {
+                       py::object wal_sync_interval_ms, bool sync_wal) {
              return CollectionOptions(
                  read_only, enable_mmap, DEFAULT_MAX_BUFFER_SIZE,
-                 parse_wal_sync_interval(wal_sync_interval_ms));
+                 parse_wal_sync_interval(wal_sync_interval_ms), sync_wal);
            }),
            py::arg("read_only") = false, py::arg("enable_mmap") = true,
            py::arg("wal_sync_interval_ms") = DEFAULT_WAL_SYNC_INTERVAL_MS,
+           py::arg("sync_wal") = true,
            R"pbdoc(
 Constructs a CollectionOption instance.
 
@@ -2217,7 +2220,12 @@ Args:
         Defaults to True.
     wal_sync_interval_ms (int, optional): Periodic WAL fsync interval in
         milliseconds. 0 disables periodic fsync. Defaults to 1000.
+    sync_wal (bool, optional): Fsync the WAL before each write call returns.
+        Defaults to True.
 )pbdoc")
+      .def_property_readonly(
+          "sync_wal",
+          [](const CollectionOptions &self) { return self.sync_wal_; })
       .def_property_readonly(
           "enable_mmap",
           [](const CollectionOptions &self) { return self.enable_mmap_; })
@@ -2235,16 +2243,17 @@ Args:
                     std::to_string(self.enable_mmap_) +
                     ", \"read_only\":" + std::to_string(self.read_only_) +
                     ", \"wal_sync_interval_ms\":" +
-                    std::to_string(self.wal_sync_interval_ms_) + "}";
+                    std::to_string(self.wal_sync_interval_ms_) +
+                    ", \"sync_wal\":" + std::to_string(self.sync_wal_) + "}";
            })
       .def(py::pickle(
           [](const CollectionOptions &self) {
             return py::make_tuple(self.read_only_, self.enable_mmap_,
                                   self.max_buffer_size_,
-                                  self.wal_sync_interval_ms_);
+                                  self.wal_sync_interval_ms_, self.sync_wal_);
           },
           [](py::tuple t) {
-            if (t.size() != 3 && t.size() != 4) {
+            if (t.size() < 3 || t.size() > 5) {
               throw std::runtime_error(
                   "Invalid pickle data for CollectionOptions");
             }
@@ -2252,8 +2261,15 @@ Args:
             obj.read_only_ = t[0].cast<bool>();
             obj.enable_mmap_ = t[1].cast<bool>();
             obj.max_buffer_size_ = t[2].cast<uint32_t>();
-            if (t.size() == 4) {
+            // The fourth item is sync_wal in builds that predate
+            // wal_sync_interval_ms, and wal_sync_interval_ms since.
+            if (t.size() == 4 && py::isinstance<py::bool_>(t[3])) {
+              obj.sync_wal_ = t[3].cast<bool>();
+            } else if (t.size() >= 4) {
               obj.wal_sync_interval_ms_ = parse_wal_sync_interval(t[3]);
+            }
+            if (t.size() == 5) {
+              obj.sync_wal_ = t[4].cast<bool>();
             }
             return obj;
           }));

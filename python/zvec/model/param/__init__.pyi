@@ -114,6 +114,8 @@ class CollectionOption:
         wal_sync_interval_ms (int): Periodic WAL fsync interval in milliseconds.
             Zero disables periodic fsync. Positive values enable it. Ignored when
             read_only=True. Default is 1000 (1 second).
+        sync_wal (bool): Fsync the WAL before each write call returns, so
+            acknowledged writes survive power loss. Default is True.
 
     Examples:
         >>> opt = CollectionOption(read_only=True, enable_mmap=False)
@@ -127,6 +129,7 @@ class CollectionOption:
         read_only: bool = False,
         enable_mmap: bool = True,
         wal_sync_interval_ms: int = 1000,
+        sync_wal: bool = True,
     ) -> None:
         """
         Constructs a CollectionOption instance.
@@ -138,6 +141,8 @@ class CollectionOption:
                 Defaults to True.
             wal_sync_interval_ms (int, optional): Periodic WAL fsync interval in
                 milliseconds. 0 disables periodic fsync. Defaults to 1000.
+            sync_wal (bool, optional): Fsync the WAL before each write call returns.
+                Defaults to True.
         """
 
     def __repr__(self) -> str: ...
@@ -146,6 +151,8 @@ class CollectionOption:
     def enable_mmap(self) -> bool: ...
     @property
     def read_only(self) -> bool: ...
+    @property
+    def sync_wal(self) -> bool: ...
     @property
     def wal_sync_interval_ms(self) -> int: ...
 
